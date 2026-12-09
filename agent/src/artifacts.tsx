@@ -1,8 +1,8 @@
 /**
- * Artifact panel (#82): the session's workspace files, and a viewer for the open one.
- * HTML, SVG and PDF render in a sandboxed iframe served from /files (CSP sandbox, opaque
+ * Reports & files panel (#82): the session's workspace files, and a viewer for the open one.
+ * HTML and SVG render in a sandboxed iframe served from /files (CSP sandbox, opaque
  * origin); Markdown, CSV, JSON and text render here; XLSX previews its first sheets;
- * PPTX/DOCX download.
+ * PDF, PPTX and DOCX open in a new tab or download (a sandboxed iframe cannot show a PDF).
  */
 import { Badge, Button, Empty, Text } from "@cloudflare/kumo";
 import {
@@ -22,9 +22,10 @@ import {
   XIcon
 } from "@phosphor-icons/react";
 import { code } from "@streamdown/code";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Streamdown } from "streamdown";
+import { SIDE_PANEL_CLASS } from "./panel";
 
 export type WorkspaceFile = { path: string; size: number; mtime: number };
 
@@ -36,6 +37,49 @@ export function extOf(path: string): string {
 
 export function displayName(path: string): string {
   return path.replace(/^\/workspace\//, "");
+}
+
+function baseName(path: string): string {
+  return path.split("/").pop() ?? path;
+}
+
+/** File kinds in the order the panel lists them: the web report first. */
+const KINDS: ReadonlyArray<{ exts: readonly string[]; label: string }> = [
+  { exts: ["html", "htm"], label: "Web report" },
+  { exts: ["pdf"], label: "PDF" },
+  { exts: ["pptx"], label: "Slides" },
+  { exts: ["xlsx"], label: "Excel workbook" },
+  { exts: ["docx"], label: "Word document" },
+  { exts: ["md"], label: "Markdown" },
+  { exts: ["csv"], label: "CSV data" },
+  { exts: ["tsv"], label: "TSV data" },
+  { exts: ["png", "jpg", "jpeg", "gif", "webp", "svg"], label: "Image" },
+  { exts: ["json", "jsonl"], label: "JSON data" },
+  { exts: ["txt"], label: "Text" }
+];
+
+function kindIndex(path: string): number {
+  const ext = extOf(path);
+  const index = KINDS.findIndex((kind) => kind.exts.includes(ext));
+  return index === -1 ? KINDS.length : index;
+}
+
+/** A plain-language label for a file's type, such as "Web report" or "Excel workbook". */
+export function fileKind(path: string): string {
+  if (path === LEDGER) return "Provenance ledger";
+  return KINDS[kindIndex(path)]?.label ?? (extOf(path) ? `${extOf(path).toUpperCase()} file` : "File");
+}
+
+/** Paths ordered for people: web reports first, then by kind and name. */
+export function sortDeliverables<T>(items: readonly T[], pathOf: (item: T) => string): T[] {
+  return [...items].sort(
+    (a, b) => kindIndex(pathOf(a)) - kindIndex(pathOf(b)) || pathOf(a).localeCompare(pathOf(b))
+  );
+}
+
+/** Whether a file is a deliverable the panel lists, rather than provenance bookkeeping. */
+export function isDeliverable(path: string): boolean {
+  return !path.includes("/.provenance/");
 }
 
 /** Artifacts are served from a separate, cookieless host (set from /api/config at startup). */
@@ -89,17 +133,17 @@ function humanSize(n: number): string {
 
 /** The session's files, refreshed on demand and while a run is going. */
 export function useWorkspaceFiles(session: string, running: boolean) {
-  const [files, setFiles] = useState<WorkspaceFile[]>([]);
+  // Kept with the session they belong to, so another session never sees them.
+  const [listed, setListed] = useState<{ session: string; files: WorkspaceFile[] }>({ session, files: [] });
   const refresh = useCallback(async () => {
     try {
       const res = await fetch(`/api/sessions/${session}/files`);
-      if (res.ok) setFiles(await res.json());
+      if (res.ok) setListed({ session, files: await res.json() });
     } catch {
       // offline; keep the last list
     }
   }, [session]);
   useEffect(() => {
-    setFiles([]);
     void refresh();
   }, [refresh]);
   useEffect(() => {
@@ -110,6 +154,7 @@ export function useWorkspaceFiles(session: string, running: boolean) {
     const timer = setInterval(() => void refresh(), 4000);
     return () => clearInterval(timer);
   }, [running, refresh]);
+  const files = listed.session === session ? listed.files : [];
   return { files, refresh };
 }
 
@@ -191,9 +236,9 @@ type Loaded =
 function Viewer({ session, file }: { session: string; file: WorkspaceFile }) {
   const ext = extOf(file.path);
   const url = fileUrl(session, file.path);
-  const framed = ["html", "htm", "svg", "pdf"].includes(ext);
+  const framed = ["html", "htm", "svg"].includes(ext);
   const image = ["png", "jpg", "jpeg", "gif", "webp"].includes(ext);
-  const binary = ["pptx", "docx", "zip"].includes(ext);
+  const binary = ["pdf", "pptx", "docx", "zip"].includes(ext);
   const [loaded, setLoaded] = useState<Loaded>({ kind: "loading" });
   const [sheet, setSheet] = useState(0);
 
@@ -243,11 +288,34 @@ function Viewer({ session, file }: { session: string; file: WorkspaceFile }) {
       <Empty
         icon={fileIcon(file.path, 32)}
         title={displayName(file.path)}
-        description={`${humanSize(file.size)} · opens in ${ext === "pptx" ? "PowerPoint, Keynote or Google Slides" : "Word or Google Docs"}`}
+        description={`${humanSize(file.size)} · ${
+          ext === "pdf"
+            ? "opens in your browser's PDF viewer"
+            : ext === "pptx"
+              ? "opens in PowerPoint, Keynote or Google Slides"
+              : ext === "docx"
+                ? "opens in Word or Google Docs"
+                : "download to open"
+        }`}
         contents={
-          <Button variant="primary" icon={<DownloadSimpleIcon size={16} />} onClick={() => window.open(fileUrl(session, file.path, true))}>
-            Download
-          </Button>
+          <div className="flex flex-wrap justify-center gap-2">
+            {ext === "pdf" ? (
+              <Button
+                variant="primary"
+                icon={<ArrowSquareOutIcon size={16} />}
+                onClick={() => window.open(fileUrl(session, file.path), "_blank", "noopener")}
+              >
+                Open in new tab
+              </Button>
+            ) : null}
+            <Button
+              variant={ext === "pdf" ? "secondary" : "primary"}
+              icon={<DownloadSimpleIcon size={16} />}
+              onClick={() => window.open(fileUrl(session, file.path, true))}
+            >
+              Download
+            </Button>
+          </div>
         }
       />
     );
@@ -327,6 +395,7 @@ function Ledger({ text }: { text: string }) {
         <details key={e.call_id} className="rounded-lg border border-kumo-line bg-kumo-base px-3 py-2">
           <summary className="flex cursor-pointer list-none items-center gap-2 text-xs">
             <Badge variant={e.is_error ? "destructive" : e.source === "curated" ? "success" : "secondary"}>
+              {e.is_error ? "Failed · " : ""}
               {SOURCE_LABEL[e.source] ?? e.source}
             </Badge>
             <code className="font-semibold">{e.tool}</code>
@@ -363,81 +432,138 @@ export function ArtifactPanel({
   onClose: () => void;
 }) {
   const open = openPath ? files.find((f) => f.path === openPath) : undefined;
-  const visible = files.filter((f) => f.path !== LEDGER);
+  const visible = sortDeliverables(
+    files.filter((f) => isDeliverable(f.path)),
+    (f) => f.path
+  );
   const ledger = files.find((f) => f.path === LEDGER);
+  const panelRef = useRef<HTMLElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  // Switching between the list and a file unmounts the button that had focus:
+  // keep keyboard users in the panel by moving focus to its heading. Not on
+  // mount: App decides where focus goes when the panel opens.
+  const mounted = useRef(false);
+  useEffect(() => {
+    if (!mounted.current) {
+      mounted.current = true;
+      return;
+    }
+    const active = document.activeElement;
+    if (active === document.body || (active && panelRef.current?.contains(active))) {
+      headingRef.current?.focus();
+    }
+  }, [openPath]);
   return (
-    <aside className="flex min-h-0 flex-col border-l border-kumo-line bg-kumo-base" aria-label="Artifacts">
-      <div className="flex h-[68px] shrink-0 items-center gap-2 border-b border-kumo-line px-3">
-        {open ? (
-          <Button variant="ghost" shape="square" aria-label="All files" onClick={() => onOpen(null)} icon={<CaretLeftIcon size={16} />} />
-        ) : null}
-        <div className="min-w-0 flex-1">
-          <Text size="sm" bold>
-            {open ? displayName(open.path) : "Artifacts"}
-          </Text>
+    <aside
+      ref={panelRef}
+      className={SIDE_PANEL_CLASS}
+      aria-label="Reports & files"
+      data-side-panel
+      tabIndex={-1}
+    >
+      <div className="shrink-0 border-b border-kumo-line">
+        <div className="flex h-14 items-center gap-1.5 px-3 sm:h-[68px]">
           {open ? (
-            <p className="truncate text-[11px] text-kumo-inactive">
-              {humanSize(open.size)} · updated {new Date(open.mtime).toLocaleTimeString()}
-            </p>
-          ) : null}
+            <>
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-label="Back to all files"
+                onClick={() => onOpen(null)}
+                icon={<CaretLeftIcon size={16} />}
+              >
+                Back
+              </Button>
+              <div className="flex-1" />
+              <Button
+                variant="ghost"
+                size="sm"
+                title="Open in a new tab"
+                onClick={() => window.open(fileUrl(session, open.path), "_blank", "noopener")}
+                icon={<ArrowSquareOutIcon size={16} />}
+              >
+                Open
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => window.open(fileUrl(session, open.path, true))}
+                icon={<DownloadSimpleIcon size={16} />}
+              >
+                Download
+              </Button>
+            </>
+          ) : (
+            <>
+              <h2 ref={headingRef} tabIndex={-1} className="min-w-0 flex-1 truncate px-1 text-sm font-semibold outline-none">
+                Reports &amp; files
+              </h2>
+              <Button variant="ghost" shape="square" aria-label="Refresh" onClick={onRefresh} icon={<ArrowClockwiseIcon size={16} />} />
+            </>
+          )}
+          <Button variant="ghost" size="sm" aria-label="Close reports and files" onClick={onClose} icon={<XIcon size={16} />}>
+            Close
+          </Button>
         </div>
         {open ? (
-          <>
-            <Button
-              variant="ghost"
-              shape="square"
-              aria-label="Open in new tab"
-              onClick={() => window.open(fileUrl(session, open.path), "_blank", "noopener")}
-              icon={<ArrowSquareOutIcon size={16} />}
-            />
-            <Button
-              variant="ghost"
-              shape="square"
-              aria-label="Download"
-              onClick={() => window.open(fileUrl(session, open.path, true))}
-              icon={<DownloadSimpleIcon size={16} />}
-            />
-          </>
-        ) : (
-          <Button variant="ghost" shape="square" aria-label="Refresh" onClick={onRefresh} icon={<ArrowClockwiseIcon size={16} />} />
-        )}
-        <Button variant="ghost" shape="square" aria-label="Close artifacts" onClick={onClose} icon={<XIcon size={16} />} />
+          <div className="flex items-center gap-2.5 px-4 pb-2.5">
+            <span className="shrink-0 text-kumo-subtle">{fileIcon(open.path, 18)}</span>
+            <div className="min-w-0 flex-1">
+              <h2 ref={headingRef} tabIndex={-1} className="truncate text-sm font-semibold outline-none">
+                {fileKind(open.path)}
+              </h2>
+              <p className="truncate text-xs text-kumo-subtle">
+                {displayName(open.path)} · {humanSize(open.size)} · updated {new Date(open.mtime).toLocaleTimeString()}
+              </p>
+            </div>
+          </div>
+        ) : null}
       </div>
-      <div className="min-h-0 flex-1 overflow-auto p-3">
+      <div className="min-h-0 min-w-0 flex-1 overflow-auto p-3">
         {open ? (
-          <div className="h-full">
+          <div className="h-full min-w-0">
             <Viewer session={session} file={open} />
           </div>
         ) : visible.length === 0 && !ledger ? (
           <Empty
             icon={<FileIcon size={28} />}
-            title="No artifacts yet"
-            description="Reports, tables, slides and data the agent writes appear here."
+            title="No reports or files yet"
+            description="Web reports, spreadsheets, slides and data the agent writes appear here."
           />
         ) : (
-          <ul className="space-y-1.5">
+          <ul className="space-y-1">
             {visible.map((f) => (
               <li key={f.path}>
                 <button
                   type="button"
                   onClick={() => onOpen(f.path)}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-kumo-elevated"
+                  className="flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left hover:bg-kumo-elevated"
                 >
-                  <span className="text-kumo-subtle">{fileIcon(f.path)}</span>
-                  <span className="min-w-0 flex-1 truncate text-sm">{displayName(f.path)}</span>
-                  <span className="shrink-0 text-[11px] text-kumo-inactive">{humanSize(f.size)}</span>
+                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-kumo-elevated text-kumo-subtle">
+                    {fileIcon(f.path, 17)}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-medium">{fileKind(f.path)}</span>
+                    <span className="block truncate text-xs text-kumo-subtle">{displayName(f.path)}</span>
+                  </span>
+                  <span className="shrink-0 text-xs text-kumo-subtle">{humanSize(f.size)}</span>
                 </button>
               </li>
             ))}
             {ledger ? (
-              <li className="border-t border-kumo-line pt-1.5">
+              <li className="border-t border-kumo-line pt-1">
                 <button
                   type="button"
                   onClick={() => onOpen(ledger.path)}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-kumo-elevated"
+                  className="flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left hover:bg-kumo-elevated"
                 >
-                  <span className="text-kumo-success">{fileIcon(ledger.path)}</span>
-                  <span className="min-w-0 flex-1 truncate text-sm">Provenance ledger</span>
+                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-kumo-elevated text-kumo-success">
+                    {fileIcon(ledger.path, 17)}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-medium">Provenance ledger</span>
+                    <span className="block truncate text-xs text-kumo-subtle">Where every number came from</span>
+                  </span>
                 </button>
               </li>
             ) : null}
@@ -467,8 +593,8 @@ export function ArtifactCard({ path, onOpen }: { path: string; onOpen: (path: st
         {fileIcon(path, 18)}
       </span>
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-sm font-semibold">{displayName(path).split("/").pop()}</span>
-        <span className="block truncate text-[11px] text-kumo-inactive">{displayName(path)} · click to open</span>
+        <span className="block truncate text-sm font-semibold">{fileKind(path)}</span>
+        <span className="block truncate text-xs text-kumo-subtle">{baseName(path)} · Open</span>
       </span>
     </button>
   );
