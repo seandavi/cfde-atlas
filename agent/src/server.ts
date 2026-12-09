@@ -19,7 +19,9 @@ import { fileResponse, listFiles, readFileBytes, safePath, servablePath, type Wo
 import { createMcpExtensions } from "./mcp";
 import { createOfficeTools } from "./office";
 import { createProvenanceExtension, LEDGER, ledgerInfo, ledgerJsonl } from "./provenance";
-import { webFetch } from "./web";
+import { webFetchTool } from "agents/webfetch/pi";
+import { webSearchTool } from "agents/websearch/pi";
+import { createPdfTool } from "./pdf";
 import { createWorkspaceTools } from "./workspace";
 
 /** AI Gateway catalog id (unified billing on the account's `default` gateway). */
@@ -52,7 +54,16 @@ export class PiAgent extends DurableObject<Env> {
       this.registry.install({
         name: "cfde-atlas",
         sections: [{ key: "preamble", render: () => PREAMBLE, tag: false }],
-        tools: [...createWorkspaceTools(this.workspace), webFetch, ...createOfficeTools(this.workspace)]
+        tools: [
+          ...createWorkspaceTools(this.workspace),
+          ...createOfficeTools(this.workspace),
+          createPdfTool(this.workspace, this.env.BROWSER),
+          // Cloudflare's web tools: search through the AI Gateway (billed to it), and fetch
+          // with a public-hosts-only URL policy, re-checked redirects, a size cap, and
+          // Markdown conversion. Fetched content arrives wrapped as untrusted.
+          webSearchTool({ binding: this.env.AI, gateway: this.env.AI_GATEWAY || "cfde-atlas" }),
+          webFetchTool({ binding: this.env.AI, userAgent: "cfde-atlas-agent/0.1 (+https://cfde-atlas-agent.cancerdatasci.org)" })
+        ]
       });
       this.registry.install(createProvenanceExtension(this.ctx.storage.sql));
       // CFDE MCP servers: our curated data up front, other programs' servers deferred

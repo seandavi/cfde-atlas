@@ -14,7 +14,8 @@ It started from Cloudflare's Pi harness example (`cloudflare/agents` `examples/n
 |---|---|
 | System prompt: CFDE grounding, provenance rules, deliverables as files | `src/grounding.ts` |
 | MCP bridge: CFDE servers through the gateway `cfde-mcp.cancerdatasci.org`. `cfde_atlas__*` (curated data, seandavi/cfde-atlas-etl#96) is offered up front; GlyGen, PerturbSeqr and PWB are deferred behind `tool_search` | `src/mcp.ts`, `MCP_SERVERS` in `src/grounding.ts` |
-| `web_fetch` (search not wired yet) | `src/web.ts` |
+| `web_search` (Cloudflare Web Search via the cfde-atlas AI Gateway) and `web_fetch` (public hosts only, redirects re-checked, Markdown conversion), from `agents/websearch/pi` and `agents/webfetch/pi` | `src/server.ts` |
+| `render_pdf` (Browser Rendering, offline) | `src/pdf.ts` |
 | Provenance ledger: every tool call appended to `/workspace/.provenance/ledger.jsonl` with source kind and result digest | `src/provenance.ts` |
 | Workspace tools: read, write, edit, ls, find, grep, delete, exec (JS + git) | `src/workspace.ts` |
 

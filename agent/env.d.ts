@@ -3,6 +3,7 @@
 interface __BaseEnv_Env {
   LOADER: WorkerLoader;
   AI: Ai;
+  BROWSER: Fetcher;
   MODEL_ID: string;
   AI_GATEWAY: string;
   SESSION_BUDGET_USD: string;
