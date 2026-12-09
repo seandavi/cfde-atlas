@@ -17,6 +17,26 @@ body {
   min-height: 100vh;
 }
 
+/*
+ * Secondary text at 4.5:1 or better on the page and panel backgrounds in
+ * both themes. Kumo's own subtle/inactive/placeholder greys fall to about
+ * 1.5:1 (inactive, light) and 2.6:1 (placeholder, light). Unlayered, so these
+ * win over Kumo's `@layer base` tokens.
+ */
+:root,
+[data-theme="kumo"] {
+  --text-color-kumo-subtle: oklch(47% 0 0);
+  --text-color-kumo-inactive: oklch(52% 0 0);
+  --text-color-kumo-placeholder: oklch(52% 0 0);
+}
+:root[data-mode="dark"],
+[data-mode="dark"] [data-theme="kumo"],
+[data-theme="kumo"][data-mode="dark"] {
+  --text-color-kumo-subtle: oklch(76% 0 0);
+  --text-color-kumo-inactive: oklch(68% 0 0);
+  --text-color-kumo-placeholder: oklch(68% 0 0);
+}
+
 /* Streamdown theme bridge — maps shadcn-style tokens to Kumo semantics */
 .sd-theme {
   --color-primary: light-dark(#e07315, #f6821f);

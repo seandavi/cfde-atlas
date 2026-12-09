@@ -2,6 +2,7 @@
 import { Button, Empty, Text } from "@cloudflare/kumo";
 import { ClockCounterClockwiseIcon, SignInIcon, SignOutIcon, XIcon } from "@phosphor-icons/react";
 import { useCallback, useEffect, useState } from "react";
+import { SIDE_PANEL_CLASS } from "./panel";
 
 export type User = { sub: string; name: string | null; email: string | null };
 export type HistoryItem = { id: string; title: string | null; created_at: number; updated_at: number };
@@ -44,10 +45,11 @@ export function AccountButton({ user, signInAvailable, session }: { user: User |
         variant="secondary"
         size="sm"
         icon={<SignInIcon size={15} />}
+        aria-label="Sign in"
         title="Sign in to keep your conversations across visits and devices"
         onClick={() => (location.href = `/auth/login?next=${encodeURIComponent(`/?s=${session}`)}`)}
       >
-        Sign in
+        <span className="hidden sm:inline">Sign in</span>
       </Button>
     );
   return (
@@ -87,7 +89,7 @@ export function HistoryPanel({
   onClose: () => void;
 }) {
   return (
-    <aside className="flex min-h-0 flex-col border-l border-kumo-line bg-kumo-base" aria-label="History">
+    <aside className={SIDE_PANEL_CLASS} aria-label="History" data-side-panel tabIndex={-1}>
       <div className="flex h-[68px] shrink-0 items-center justify-between gap-2 border-b border-kumo-line px-4">
         <Text size="sm" bold>
           Your conversations
