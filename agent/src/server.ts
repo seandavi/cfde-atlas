@@ -3,6 +3,7 @@ import { Workspace, type DurableObjectStorageLike } from "@cloudflare/computer";
 import { CodemodeBackend } from "@cloudflare/computer/backends/codemode";
 import { createGitClient } from "@cloudflare/computer/git";
 import { createGitModule } from "@cloudflare/computer/modules/git";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { routeAgentRequest } from "agents";
@@ -13,10 +14,11 @@ import { WebSockets } from "agents/websockets";
 import { PiSessionSockets } from "./sockets";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { MCP_SERVERS, PREAMBLE } from "./grounding";
-import { fileResponse, listFiles, readFileBytes, safePath, type WorkspaceFile } from "./files";
+import { currentUser, handleAuth } from "./auth";
+import { fileResponse, listFiles, readFileBytes, safePath, servablePath, type WorkspaceFile } from "./files";
 import { createMcpExtensions } from "./mcp";
 import { createOfficeTools } from "./office";
-import { createProvenanceExtension } from "./provenance";
+import { createProvenanceExtension, LEDGER, ledgerInfo, ledgerJsonl } from "./provenance";
 import { webFetch } from "./web";
 import { createWorkspaceTools } from "./workspace";
 
@@ -26,7 +28,7 @@ const DEFAULT_MODEL_ID = "anthropic/claude-opus-5.5";
 /** One CFDE Atlas conversation, backed by one Durable Object. */
 export class PiAgent extends DurableObject<Env> {
   // Workers AI and AI Gateway over the AI binding, as a pi-ai provider.
-  readonly ai = createAI({ binding: this.env.AI });
+  readonly ai = createAI({ binding: this.env.AI, gateway: this.env.AI_GATEWAY || "cfde-atlas" });
   // A durable filesystem on the object's SQLite, beside pi's own tables.
   // `exec` runs JavaScript modules in a fresh Dynamic Worker per call, with
   // no network of its own. `git` turns on `workspace.git`, which the `codemode:git`
@@ -39,7 +41,7 @@ export class PiAgent extends DurableObject<Env> {
         loader: this.env.LOADER,
         root: "/workspace",
         access: "read-write",
-        modules: { "codemode:git": createGitModule({ allowNetwork: true }) }
+        modules: { "codemode:git": createGitModule({ allowNetwork: false }) }
       })
     ]
   });
@@ -52,7 +54,7 @@ export class PiAgent extends DurableObject<Env> {
         sections: [{ key: "preamble", render: () => PREAMBLE, tag: false }],
         tools: [...createWorkspaceTools(this.workspace), webFetch, ...createOfficeTools(this.workspace)]
       });
-      this.registry.install(createProvenanceExtension(this.workspace));
+      this.registry.install(createProvenanceExtension(this.ctx.storage.sql));
       // CFDE MCP servers: our curated data up front, other programs' servers deferred
       // behind tool_search (GlyGen alone has 54 tools).
       for (const ext of await createMcpExtensions(MCP_SERVERS, (server, error) =>
@@ -88,9 +90,26 @@ export class PiAgent extends DurableObject<Env> {
   });
 
   // App glue, not the harness: how this app puts sessions on a socket.
-  readonly sockets = new PiSessionSockets(this.harness, this.registry, (tag) =>
-    this.ctx.getWebSockets(tag)
+  readonly sockets = new PiSessionSockets(
+    this.harness,
+    this.registry,
+    (tag) => this.ctx.getWebSockets(tag),
+    () => this.#budgetRefusal()
   );
+
+  /** Model spend of this conversation so far, in USD. */
+  async spend(): Promise<number> {
+    const usage = await (await this.harness.pi()).usage(BACKGROUND_CONTEXT);
+    return Object.values(usage.models).reduce((sum, u) => sum + ((u as { cost?: { total?: number } }).cost?.total ?? 0), 0);
+  }
+
+  async #budgetRefusal(): Promise<string | null> {
+    const cap = Number(this.env.SESSION_BUDGET_USD || "5");
+    const spent = await this.spend();
+    return spent >= cap
+      ? `This conversation has reached its budget ($${cap.toFixed(2)} of model usage). Start a new conversation to continue.`
+      : null;
+  }
   readonly webSockets = new WebSockets(this.sockets.options());
   readonly lifecycle = Lifecycle.install(this)
     .use(this.webSockets)
@@ -98,13 +117,16 @@ export class PiAgent extends DurableObject<Env> {
 
   /** Workspace files, newest first, for the artifact panel. */
   async files(): Promise<WorkspaceFile[]> {
-    return listFiles(this.workspace);
+    const files = await listFiles(this.workspace);
+    const ledger = ledgerInfo(this.ctx.storage.sql);
+    return ledger ? [...files, { path: LEDGER, ...ledger }] : files;
   }
 
-  /** One workspace file's bytes, or null when it does not exist. */
+  /** One workspace file's bytes, or null when it does not exist or is not servable. */
   async file(path: string): Promise<Uint8Array | null> {
+    if (path === LEDGER) return new TextEncoder().encode(ledgerJsonl(this.ctx.storage.sql));
     try {
-      return await readFileBytes(this.workspace, safePath(path));
+      return await readFileBytes(this.workspace, await servablePath(this.workspace, safePath(path)));
     } catch {
       return null;
     }
@@ -119,16 +141,44 @@ export class PiAgent extends DurableObject<Env> {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    // Artifact panel: list a session's workspace, and serve its files (sandboxed).
-    const list = url.pathname.match(/^\/api\/sessions\/([\w-]{1,100})\/files$/);
-    if (list) return Response.json(await env.PiAgent.getByName(list[1]).files());
-    const file = url.pathname.match(/^\/files\/([\w-]{1,100})\/(.+)$/);
-    if (file) {
-      const path = safePath(decodeURIComponent(file[2]));
+    // Artifacts are served only from the separate files host, never from the app's origin.
+    if (url.hostname === env.FILES_HOST) {
+      const file = url.pathname.match(/^\/files\/([\w-]{1,100})\/(.+)$/);
+      if (!file) return new Response("Not found", { status: 404 });
+      let path: string;
+      try {
+        path = safePath(decodeURIComponent(file[2]));
+      } catch {
+        return new Response("Bad path", { status: 400 });
+      }
       const bytes = await env.PiAgent.getByName(file[1]).file(path);
       if (!bytes) return new Response("Not found", { status: 404 });
       return fileResponse(path, bytes, url.searchParams.has("download"));
     }
+    // WebSockets only from our own pages (cookies ride along on upgrades).
+    if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+      const origin = request.headers.get("origin");
+      if (origin && new URL(origin).host !== url.host) return new Response("Forbidden origin", { status: 403 });
+    }
+    const auth = await handleAuth(request, env);
+    if (auth) return auth;
+    // Signed-in user and their history (#81). Anonymous callers get { user: null }.
+    if (url.pathname === "/api/me") {
+      const user = await currentUser(request, env);
+      if (!user) return Response.json({ user: null, sessions: [], signInAvailable: Boolean(env.OIDC_CLIENT_SECRET) });
+      const history = env.UserHistory.getByName(user.sub);
+      if (request.method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as { id?: string; title?: string; hide?: boolean };
+        if (!body.id || !/^[\w-]{1,100}$/.test(body.id)) return Response.json({ error: "bad id" }, { status: 400 });
+        if (body.hide) await history.hide(body.id);
+        else await history.touch(body.id, body.title ?? null);
+      }
+      return Response.json({ user, sessions: await history.list(), signInAvailable: true });
+    }
+    // Artifact panel: list a session's workspace, and serve its files (sandboxed).
+    const list = url.pathname.match(/^\/api\/sessions\/([\w-]{1,100})\/files$/);
+    if (list) return Response.json(await env.PiAgent.getByName(list[1]).files());
+    if (url.pathname === "/api/config") return Response.json({ filesOrigin: `https://${env.FILES_HOST}` });
     if (url.pathname === "/api/session") {
       // A fresh session id for the client to open its WebSocket against.
       return Response.json({ session: crypto.randomUUID() });
@@ -147,3 +197,5 @@ export default {
     }
   }
 } satisfies ExportedHandler<Env>;
+
+export { UserHistory } from "./history";

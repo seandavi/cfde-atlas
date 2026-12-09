@@ -7,18 +7,40 @@
   "main": "src/server.ts",
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
-  "routes": [{ "pattern": "cfde-atlas-agent.cancerdatasci.org", "custom_domain": true }],
+  "routes": [
+    { "pattern": "cfde-atlas-agent.cancerdatasci.org", "custom_domain": true },
+    // Artifacts are served only from this cookieless host (see src/files.ts).
+    { "pattern": "cfde-atlas-files.cancerdatasci.org", "custom_domain": true }
+  ],
   "ai": { "binding": "AI", "remote": true },
   // `exec` runs JavaScript in Dynamic Workers minted through this.
   "worker_loaders": [{ "binding": "LOADER" }],
-  "vars": { "MODEL_ID": "anthropic/claude-opus-5.5" },
+  "vars": {
+    "MODEL_ID": "anthropic/claude-opus-5.5",
+    // Dedicated AI Gateway: 600 requests/hour and a $50/day spend limit across all users.
+    "AI_GATEWAY": "cfde-atlas",
+    // Per-conversation cap on model spend.
+    "SESSION_BUDGET_USD": "5",
+    "FILES_HOST": "cfde-atlas-files.cancerdatasci.org",
+    // Optional sign-in (#81). Secrets, from GSM:
+    //   OIDC_CLIENT_SECRET  cfde-atlas-authentik-client-secret
+    //   SESSION_SECRET      cfde-atlas-session-signing-key
+    "OIDC_ISSUER": "https://id.cancerdatasci.org/application/o/cfde-atlas/",
+    "OIDC_CLIENT_ID": "cfde-atlas"
+  },
   "assets": {
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/agents/*", "/files/*"]
+    "run_worker_first": ["/api/*", "/agents/*", "/files/*", "/auth/*"]
   },
   "durable_objects": {
-    "bindings": [{ "name": "PiAgent", "class_name": "PiAgent" }]
+    "bindings": [
+      { "name": "PiAgent", "class_name": "PiAgent" },
+      { "name": "UserHistory", "class_name": "UserHistory" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PiAgent"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["PiAgent"] },
+    { "tag": "v2", "new_sqlite_classes": ["UserHistory"] }
+  ],
   "observability": { "enabled": true }
 }

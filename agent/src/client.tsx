@@ -9,6 +9,7 @@ import {
 } from "@cloudflare/kumo";
 import {
   ArrowUpIcon,
+  ClockCounterClockwiseIcon,
   BrainIcon,
   CheckCircleIcon,
   CodeIcon,
@@ -29,9 +30,11 @@ import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState
 import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { Streamdown } from "streamdown";
+import { AccountButton, HistoryPanel, useMe } from "./account";
 import {
   ArtifactCard,
   ArtifactPanel,
+  setFilesOrigin,
   artifactPathOf,
   useWorkspaceFiles
 } from "./artifacts";
@@ -72,11 +75,9 @@ const SUGGESTIONS = [
 ] satisfies Array<{ icon: ReactNode; label: string; value: string }>;
 
 function getSession(): string {
+  // A shared link opens that conversation in this tab without making it this browser's default.
   const shared = new URLSearchParams(location.search).get("s");
-  if (shared && /^[\w-]{1,100}$/.test(shared)) {
-    localStorage.setItem(SESSION_KEY, shared);
-    return shared;
-  }
+  if (shared && /^[\w-]{1,100}$/.test(shared)) return shared;
   const existing = localStorage.getItem(SESSION_KEY);
   if (existing) return existing;
   const created = crypto.randomUUID();
@@ -456,7 +457,7 @@ function Sidebar({
 function App() {
   const [session, setSession] = useState(getSession);
   const [prompt, setPrompt] = useState("");
-  const [panel, setPanel] = useState<"artifacts" | "tools" | null>(() =>
+  const [panel, setPanel] = useState<"artifacts" | "tools" | "history" | null>(() =>
     window.matchMedia("(min-width: 1100px)").matches ? "artifacts" : null
   );
   const [openPath, setOpenPath] = useState<string | null>(null);
@@ -487,6 +488,21 @@ function App() {
   } = usePiSession(session);
   const runningTools = running_.map((tool) => tool.name);
   const { files, refresh: refreshFiles } = useWorkspaceFiles(session, running);
+  const me = useMe();
+  const firstPrompt = messages.find((m) => m.role === "user")?.parts.find((p) => p.type === "text");
+  const title = firstPrompt && "text" in firstPrompt ? firstPrompt.text : undefined;
+  // Signed in: record this conversation in the user's history once it has a message.
+  useEffect(() => {
+    if (me.user && title) me.touch(session, title);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [me.user?.sub, session, title]);
+  const openSession = (id: string) => {
+    localStorage.setItem(SESSION_KEY, id);
+    following.current = true;
+    setOpenPath(null);
+    window.history.replaceState(null, "", `?s=${id}`);
+    setSession(id);
+  };
   const openArtifact = (path: string) => {
     setOpenPath(path);
     setPanel("artifacts");
@@ -584,7 +600,7 @@ function App() {
       className={`grid h-dvh overflow-hidden bg-kumo-elevated text-kumo-default ${
         panel === "artifacts"
           ? "lg:grid-cols-[minmax(460px,1fr)_minmax(420px,46vw)]"
-          : panel === "tools"
+          : panel === "tools" || panel === "history"
             ? "lg:grid-cols-[minmax(520px,1fr)_minmax(300px,26vw)]"
             : "grid-cols-1"
       }`}
@@ -625,6 +641,14 @@ function App() {
                 {files.length > 0 ? `Artifacts (${files.filter((f) => !f.path.includes("/.provenance/")).length})` : "Artifacts"}
               </Button>
               <Button
+                variant={panel === "history" ? "secondary" : "ghost"}
+                shape="square"
+                aria-label="History"
+                aria-expanded={panel === "history"}
+                onClick={() => setPanel((p) => (p === "history" ? null : "history"))}
+                icon={<ClockCounterClockwiseIcon size={16} />}
+              />
+              <Button
                 variant="ghost"
                 shape="square"
                 aria-label="Tools"
@@ -648,6 +672,7 @@ function App() {
                 icon={<PlusIcon size={16} />}
               />
               <ModeToggle />
+              <AccountButton user={me.user} signInAvailable={me.signInAvailable} session={session} />
             </div>
           </div>
         </header>
@@ -840,6 +865,15 @@ function App() {
           activeTools={runningTools}
           onClose={() => setPanel(null)}
         />
+      ) : panel === "history" ? (
+        <HistoryPanel
+          user={me.user}
+          sessions={me.sessions}
+          current={session}
+          onOpen={openSession}
+          onHide={me.hide}
+          onClose={() => setPanel(null)}
+        />
       ) : panel === "artifacts" ? (
         <ArtifactPanel
           session={session}
@@ -857,4 +891,8 @@ function App() {
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing #root element");
-createRoot(root).render(<App />);
+fetch("/api/config")
+  .then((res) => (res.ok ? res.json() : {}))
+  .then((cfg: { filesOrigin?: string }) => setFilesOrigin(cfg.filesOrigin ?? ""))
+  .catch(() => {})
+  .finally(() => createRoot(root).render(<App />));

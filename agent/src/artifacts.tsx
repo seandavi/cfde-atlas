@@ -38,9 +38,15 @@ export function displayName(path: string): string {
   return path.replace(/^\/workspace\//, "");
 }
 
+/** Artifacts are served from a separate, cookieless host (set from /api/config at startup). */
+let filesOrigin = "";
+export function setFilesOrigin(origin: string) {
+  filesOrigin = origin;
+}
+
 export function fileUrl(session: string, path: string, download = false): string {
-  const rel = displayName(path).split("/").map(encodeURIComponent).join("/");
-  return `/files/${session}/${rel}${download ? "?download" : ""}`;
+  const rel = path.replace(/^\/workspace\//, "").split("/").map(encodeURIComponent).join("/");
+  return `${filesOrigin}/files/${session}/${rel}${download ? "?download" : ""}`;
 }
 
 export function fileIcon(path: string, size = 16): ReactNode {
@@ -226,7 +232,7 @@ function Viewer({ session, file }: { session: string; file: WorkspaceFile }) {
         key={`${file.path}-${file.mtime}`}
         title={displayName(file.path)}
         src={`${url}?v=${file.mtime}`}
-        sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads"
+        sandbox="allow-scripts allow-downloads"
         className="h-full w-full rounded-lg bg-white ring ring-kumo-line"
       />
     );

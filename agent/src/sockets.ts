@@ -114,17 +114,21 @@ export class PiSessionSockets {
   readonly #registry: RegistryReader;
   readonly #getWebSockets: (tag?: string) => WebSocket[];
   readonly #watches = new Map<WebSocket, ConversationWatch>();
+  readonly #beforeSubmit: () => Promise<string | null>;
   #closed = false;
 
   constructor(
     harness: PiHarness,
     /** The registry pi was opened with, for the tool list sent on connect. */
     registry: RegistryReader,
-    getWebSockets: (tag?: string) => WebSocket[]
+    getWebSockets: (tag?: string) => WebSocket[],
+    /** Return a message to refuse a submit (budget), or null to allow it. */
+    beforeSubmit: () => Promise<string | null> = async () => null
   ) {
     this.#harness = harness;
     this.#registry = registry;
     this.#getWebSockets = getWebSockets;
+    this.#beforeSubmit = beforeSubmit;
   }
 
   options(): WebSocketsOptions {
@@ -290,11 +294,14 @@ export class PiSessionSockets {
   ): Promise<PiCommandResult> {
     const handle = this.#harness.session(session);
     switch (message.type) {
-      case "submit":
+      case "submit": {
+        const refusal = await this.#beforeSubmit();
+        if (refusal) throw new Error(refusal);
         return await handle.submit(message.input, {
           ...(message.whenBusy ? { whenBusy: message.whenBusy } : {}),
           ...(message.operationId ? { operationId: message.operationId } : {})
         });
+      }
       case "abort":
         return await handle.abort();
       case "reset":
