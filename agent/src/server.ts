@@ -13,7 +13,9 @@ import { WebSockets } from "agents/websockets";
 import { PiSessionSockets } from "./sockets";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { MCP_SERVERS, PREAMBLE } from "./grounding";
+import { fileResponse, listFiles, readFileBytes, safePath, type WorkspaceFile } from "./files";
 import { createMcpExtensions } from "./mcp";
+import { createOfficeTools } from "./office";
 import { createProvenanceExtension } from "./provenance";
 import { webFetch } from "./web";
 import { createWorkspaceTools } from "./workspace";
@@ -48,7 +50,7 @@ export class PiAgent extends DurableObject<Env> {
       this.registry.install({
         name: "cfde-atlas",
         sections: [{ key: "preamble", render: () => PREAMBLE, tag: false }],
-        tools: [...createWorkspaceTools(this.workspace), webFetch]
+        tools: [...createWorkspaceTools(this.workspace), webFetch, ...createOfficeTools(this.workspace)]
       });
       this.registry.install(createProvenanceExtension(this.workspace));
       // CFDE MCP servers: our curated data up front, other programs' servers deferred
@@ -94,6 +96,20 @@ export class PiAgent extends DurableObject<Env> {
     .use(this.webSockets)
     .use(this.harness);
 
+  /** Workspace files, newest first, for the artifact panel. */
+  async files(): Promise<WorkspaceFile[]> {
+    return listFiles(this.workspace);
+  }
+
+  /** One workspace file's bytes, or null when it does not exist. */
+  async file(path: string): Promise<Uint8Array | null> {
+    try {
+      return await readFileBytes(this.workspace, safePath(path));
+    } catch {
+      return null;
+    }
+  }
+
   /** Host startup, after the harness has opened pi. */
   async onStart(): Promise<void> {
     await this.sockets.reattach();
@@ -102,7 +118,18 @@ export class PiAgent extends DurableObject<Env> {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    if (new URL(request.url).pathname === "/api/session") {
+    const url = new URL(request.url);
+    // Artifact panel: list a session's workspace, and serve its files (sandboxed).
+    const list = url.pathname.match(/^\/api\/sessions\/([\w-]{1,100})\/files$/);
+    if (list) return Response.json(await env.PiAgent.getByName(list[1]).files());
+    const file = url.pathname.match(/^\/files\/([\w-]{1,100})\/(.+)$/);
+    if (file) {
+      const path = safePath(decodeURIComponent(file[2]));
+      const bytes = await env.PiAgent.getByName(file[1]).file(path);
+      if (!bytes) return new Response("Not found", { status: 404 });
+      return fileResponse(path, bytes, url.searchParams.has("download"));
+    }
+    if (url.pathname === "/api/session") {
       // A fresh session id for the client to open its WebSocket against.
       return Response.json({ session: crypto.randomUUID() });
     }

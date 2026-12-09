@@ -25,16 +25,25 @@ import {
   XIcon
 } from "@phosphor-icons/react";
 import { code } from "@streamdown/code";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { Streamdown } from "streamdown";
+import {
+  ArtifactCard,
+  ArtifactPanel,
+  artifactPathOf,
+  useWorkspaceFiles
+} from "./artifacts";
 import type { ToolInfo, TranscriptMessage, TranscriptPart } from "./protocol";
 import { usePiSession } from "./use-pi-session";
 import "./styles.css";
 
-const SESSION_KEY = "pi-harness-session";
-const MODEL = "@cf/deepseek-ai/deepseek-v4.1-flash-1017";
+const SESSION_KEY = "cfde-atlas-session";
+const MODEL = "claude-opus-5.5";
+
+/** Opens a workspace file in the artifact panel; set by App. */
+const OpenArtifact = createContext<(path: string) => void>(() => {});
 /** How close to the bottom (px) still counts as "at the bottom". */
 const BOTTOM_THRESHOLD = 32;
 
@@ -44,25 +53,30 @@ type EntryMessage = Exclude<TranscriptMessage, { role: "gap" }>;
 const SUGGESTIONS = [
   {
     icon: <FilePlusIcon size={15} />,
-    label: "Write a file",
+    label: "What is CFDE?",
     value:
-      "Write a haiku about Durable Objects to /workspace/haiku.txt, then read it back."
+      "What is the Common Fund Data Ecosystem, which programs and data resources does it include, and what does each offer? Write a one-page HTML overview with links."
   },
   {
     icon: <CodeIcon size={15} />,
-    label: "Run JavaScript",
+    label: "Data deposits",
     value:
-      "Use exec to run JavaScript that lists /workspace and returns the size of each file."
+      "Which CFDE data resources have the most papers depositing data, and how diverse are the depositing institutions? Give me a CSV and a short Markdown summary."
   },
   {
     icon: <GitBranchIcon size={15} />,
-    label: "Clone a repo",
+    label: "Reach of a grant",
     value:
-      "Clone https://github.com/octocat/Hello-World into /workspace/hello, then show its git log."
+      "For the CFDE grant with the most citing papers, show its second-generation reach: citing papers, the NIH grants behind them, and their institutions. Make a 4-slide deck."
   }
 ] satisfies Array<{ icon: ReactNode; label: string; value: string }>;
 
 function getSession(): string {
+  const shared = new URLSearchParams(location.search).get("s");
+  if (shared && /^[\w-]{1,100}$/.test(shared)) {
+    localStorage.setItem(SESSION_KEY, shared);
+    return shared;
+  }
   const existing = localStorage.getItem(SESSION_KEY);
   if (existing) return existing;
   const created = crypto.randomUUID();
@@ -107,6 +121,9 @@ function ToolCallCard({
   part: Extract<TranscriptPart, { type: "tool-call" }>;
   running: boolean;
 }) {
+  const openArtifact = useContext(OpenArtifact);
+  const artifact = artifactPathOf(part.name, part.arguments);
+  if (artifact && !running) return <ArtifactCard path={artifact} onOpen={openArtifact} />;
   return (
     <details className="rounded-xl border border-kumo-line bg-kumo-base">
       <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2.5">
@@ -248,12 +265,15 @@ function UserMessage({ message }: { message: EntryMessage }) {
 function AssistantMessage({
   message,
   streaming = false,
-  runningTools
+  runningTools,
+  artifacts = []
 }: {
   message: EntryMessage;
   streaming?: boolean;
   runningTools: readonly string[];
+  artifacts?: readonly string[];
 }) {
+  const openArtifact = useContext(OpenArtifact);
   return (
     <div className="flex items-start gap-3">
       <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-kumo-brand text-white">
@@ -272,6 +292,13 @@ function AssistantMessage({
           />
         ))}
         {streaming ? <span className="streaming-cursor" /> : null}
+        {artifacts.length > 0 ? (
+          <div className="grid gap-2 sm:grid-cols-2">
+            {artifacts.map((path) => (
+              <ArtifactCard key={path} path={path} onOpen={openArtifact} />
+            ))}
+          </div>
+        ) : null}
         {message.error ? (
           <div
             role="alert"
@@ -326,13 +353,16 @@ function Message({
   streaming = false,
   runningTools,
   loading = false,
-  onFillGap
+  onFillGap,
+  artifacts = []
 }: {
   message: TranscriptMessage;
   streaming?: boolean;
   runningTools: readonly string[];
   loading?: boolean;
   onFillGap?: (gap: Extract<TranscriptMessage, { role: "gap" }>) => void;
+  /** Files written during the turn this message ends, shown as cards after it. */
+  artifacts?: readonly string[];
 }) {
   switch (message.role) {
     case "user":
@@ -343,6 +373,7 @@ function Message({
           message={message}
           streaming={streaming}
           runningTools={runningTools}
+          artifacts={artifacts}
         />
       );
     case "tool":
@@ -425,9 +456,10 @@ function Sidebar({
 function App() {
   const [session, setSession] = useState(getSession);
   const [prompt, setPrompt] = useState("");
-  const [toolsOpen, setToolsOpen] = useState(
-    () => window.matchMedia("(min-width: 1100px)").matches
+  const [panel, setPanel] = useState<"artifacts" | "tools" | null>(() =>
+    window.matchMedia("(min-width: 1100px)").matches ? "artifacts" : null
   );
+  const [openPath, setOpenPath] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLElement>(null);
   // Distance from the bottom to keep while earlier messages load above.
@@ -454,6 +486,32 @@ function App() {
     fillGap
   } = usePiSession(session);
   const runningTools = running_.map((tool) => tool.name);
+  const { files, refresh: refreshFiles } = useWorkspaceFiles(session, running);
+  const openArtifact = (path: string) => {
+    setOpenPath(path);
+    setPanel("artifacts");
+    void refreshFiles();
+  };
+  // Files written during each turn, attached to the turn's final answer as cards.
+  const turnArtifacts = new Map<string, string[]>();
+  {
+    let turnStart = 0;
+    for (const m of messages) {
+      if (m.role === "user") turnStart = m.timestamp;
+      if (m.role === "assistant" && m.stopReason && m.stopReason !== "toolUse") {
+        const paths = files
+          .filter((f) => !f.path.includes("/.provenance/") && f.mtime >= turnStart - 1000 && f.mtime <= m.timestamp + 5000)
+          .map((f) => f.path)
+          .sort();
+        if (paths.length) turnArtifacts.set(m.id, paths);
+      }
+    }
+  }
+  const share = async () => {
+    const url = `${location.origin}${location.pathname}?s=${session}`;
+    await navigator.clipboard.writeText(url).catch(() => {});
+    window.history.replaceState(null, "", `?s=${session}`);
+  };
   const parkedTools = running_
     .filter((tool) => tool.parked)
     .map((tool) => tool.name);
@@ -513,17 +571,22 @@ function App() {
     const next = crypto.randomUUID();
     localStorage.setItem(SESSION_KEY, next);
     following.current = true;
+    setOpenPath(null);
+    window.history.replaceState(null, "", location.pathname);
     setSession(next);
   };
 
   const empty = messages.length === 0 && !earlier && !live && !running;
 
   return (
+    <OpenArtifact.Provider value={openArtifact}>
     <div
       className={`grid h-dvh overflow-hidden bg-kumo-elevated text-kumo-default ${
-        toolsOpen
-          ? "lg:grid-cols-[minmax(520px,1fr)_minmax(300px,26vw)]"
-          : "grid-cols-1"
+        panel === "artifacts"
+          ? "lg:grid-cols-[minmax(460px,1fr)_minmax(420px,46vw)]"
+          : panel === "tools"
+            ? "lg:grid-cols-[minmax(520px,1fr)_minmax(300px,26vw)]"
+            : "grid-cols-1"
       }`}
     >
       <section className="flex min-h-0 min-w-0 flex-col" aria-label="Chat">
@@ -534,9 +597,9 @@ function App() {
                 <BrainIcon size={20} weight="bold" />
               </div>
               <div className="min-w-0">
-                <h1 className="truncate text-base font-semibold">Pi harness</h1>
+                <h1 className="truncate text-base font-semibold">CFDE Atlas</h1>
                 <p className="truncate text-xs text-kumo-subtle">
-                  Session <code>{session.slice(0, 8)}</code>
+                  Agent preview · session <code>{session.slice(0, 8)}</code>
                 </p>
               </div>
             </div>
@@ -552,12 +615,30 @@ function App() {
                     : "Reconnecting"}
               </Badge>
               <Button
+                variant={panel === "artifacts" ? "secondary" : "ghost"}
+                size="sm"
+                aria-label="Artifacts"
+                aria-expanded={panel === "artifacts"}
+                onClick={() => setPanel((p) => (p === "artifacts" ? null : "artifacts"))}
+                icon={<FilePlusIcon size={16} />}
+              >
+                {files.length > 0 ? `Artifacts (${files.filter((f) => !f.path.includes("/.provenance/")).length})` : "Artifacts"}
+              </Button>
+              <Button
                 variant="ghost"
                 shape="square"
                 aria-label="Tools"
-                aria-expanded={toolsOpen}
-                onClick={() => setToolsOpen((open) => !open)}
+                aria-expanded={panel === "tools"}
+                onClick={() => setPanel((p) => (p === "tools" ? null : "tools"))}
                 icon={<WrenchIcon size={16} />}
+              />
+              <Button
+                variant="ghost"
+                shape="square"
+                aria-label="Copy share link"
+                title="Copy a link to this conversation"
+                onClick={() => void share()}
+                icon={<ArrowUpIcon size={16} className="rotate-45" />}
               />
               <Button
                 variant="ghost"
@@ -581,8 +662,8 @@ function App() {
               <div className="py-10 sm:py-16">
                 <Empty
                   icon={<BrainIcon size={32} />}
-                  title="Ask Pi something that needs a tool"
-                  description="Tool calls and results stream in as they happen."
+                  title="Ask about the Common Fund Data Ecosystem"
+                  description="The agent works from curated CFDE data, CFDE programs' own servers and the web, and records where every number came from. Reports, tables and slides appear under Artifacts."
                 />
                 <div className="mt-6 flex flex-wrap justify-center gap-2">
                   {SUGGESTIONS.map((suggestion) => (
@@ -622,6 +703,7 @@ function App() {
                 runningTools={runningTools}
                 loading={loading}
                 onFillGap={fillGap}
+                artifacts={turnArtifacts.get(message.id)}
               />
             ))}
 
@@ -701,9 +783,9 @@ function App() {
                 placeholder={
                   running
                     ? "Queue a follow-up, or steer the running turn"
-                    : "Ask Pi to use a tool"
+                    : "Ask about CFDE programs, data, reuse or impact"
                 }
-                aria-label="Message Pi"
+                aria-label="Message the CFDE Atlas agent"
                 disabled={!connected}
                 rows={2}
                 className="flex-1 !bg-transparent !shadow-none !ring-0 !outline-none focus:!ring-0"
@@ -752,14 +834,24 @@ function App() {
         </div>
       </section>
 
-      {toolsOpen ? (
+      {panel === "tools" ? (
         <Sidebar
           tools={catalog}
           activeTools={runningTools}
-          onClose={() => setToolsOpen(false)}
+          onClose={() => setPanel(null)}
+        />
+      ) : panel === "artifacts" ? (
+        <ArtifactPanel
+          session={session}
+          files={files}
+          openPath={openPath}
+          onOpen={setOpenPath}
+          onRefresh={() => void refreshFiles()}
+          onClose={() => setPanel(null)}
         />
       ) : null}
     </div>
+    </OpenArtifact.Provider>
   );
 }
 

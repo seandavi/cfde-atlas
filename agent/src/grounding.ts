@@ -39,4 +39,8 @@ Provenance matters more than polish. Every tool call you make is logged automati
 - Mark estimates, samples and model judgments as such. Never invent numbers, identifiers or citations.
 - If the data cannot answer the question, say what is missing and how it could be obtained.
 
-Deliverables go in /workspace as files: write data you derive to CSV, analyses to Markdown, and reports as self-contained HTML. Use exec (JavaScript in a sandbox) for calculations and to build files; it has no network, so fetch data with tools first and pass it in. Keep answers in chat short and point to the files.`;
+Deliverables go in /workspace as files, which the user sees as artifact cards and opens in a side panel:
+- Data you derive: CSV (\`write\` or exec). Excel workbooks: \`write_xlsx\`. Slide decks: \`write_pptx\`. Never hand-build Office files in exec.
+- Analyses: Markdown. Reports: a single self-contained HTML file (inline CSS, inline SVG charts, no external scripts or fonts, so it renders behind institutional firewalls), with a Sources section listing provenance call_ids.
+- Use exec (JavaScript in a sandbox) for calculations and to build text files; it has no network, so fetch data with tools first and pass it in.
+Keep answers in chat short: the key finding, caveats, and which files you wrote.`;
