@@ -9,13 +9,13 @@ import {
 } from "@cloudflare/kumo";
 import {
   ArrowUpIcon,
+  CaretDownIcon,
   ClockCounterClockwiseIcon,
   BrainIcon,
   CheckCircleIcon,
-  CodeIcon,
-  FilePlusIcon,
+  FilesIcon,
   GearIcon,
-  GitBranchIcon,
+  ListChecksIcon,
   MoonIcon,
   PaperPlaneRightIcon,
   PlusIcon,
@@ -27,7 +27,6 @@ import {
 } from "@phosphor-icons/react";
 import { code } from "@streamdown/code";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { Streamdown } from "streamdown";
 import { AccountButton, HistoryPanel, useMe } from "./account";
@@ -36,10 +35,22 @@ import {
   ArtifactPanel,
   setFilesOrigin,
   artifactPathOf,
+  isDeliverable,
+  sortDeliverables,
   useWorkspaceFiles
 } from "./artifacts";
+import { SIDE_PANEL_CLASS, WIDE_QUERY } from "./panel";
 import type { ToolInfo, TranscriptMessage, TranscriptPart } from "./protocol";
+import {
+  groupTranscript,
+  stepCount,
+  toolStatus,
+  type EntryMessage,
+  type TranscriptBlock,
+  type TurnStep
+} from "./turns";
 import { usePiSession } from "./use-pi-session";
+import type { PiRunningTool } from "./view";
 import "./styles.css";
 
 const SESSION_KEY = "cfde-atlas-session";
@@ -50,29 +61,29 @@ const OpenArtifact = createContext<(path: string) => void>(() => {});
 /** How close to the bottom (px) still counts as "at the bottom". */
 const BOTTOM_THRESHOLD = 32;
 
-/** A message projected from a pi entry: anything but a gap. */
-type EntryMessage = Exclude<TranscriptMessage, { role: "gap" }>;
+type Panel = "artifacts" | "tools" | "history";
 
-const SUGGESTIONS = [
-  {
-    icon: <FilePlusIcon size={15} />,
-    label: "What is CFDE?",
-    value:
-      "What is the Common Fund Data Ecosystem, which programs and data resources does it include, and what does each offer? Write a one-page HTML overview with links."
-  },
-  {
-    icon: <CodeIcon size={15} />,
-    label: "Data deposits",
-    value:
-      "Which CFDE data resources have the most papers depositing data, and how diverse are the depositing institutions? Give me a CSV and a short Markdown summary."
-  },
-  {
-    icon: <GitBranchIcon size={15} />,
-    label: "Reach of a grant",
-    value:
-      "For the CFDE grant with the most citing papers, show its second-generation reach: citing papers, the NIH grants behind them, and their institutions. Make a 4-slide deck."
-  }
-] satisfies Array<{ icon: ReactNode; label: string; value: string }>;
+/** Example questions on the first-run screen; clicking one fills the composer. */
+const EXAMPLES = [
+  "Which CFDE data resources receive the most data deposits, and from how many institutions?",
+  "What does the Common Fund Data Ecosystem include, program by program? Make a one-page web report.",
+  "For the CFDE grant with the most citing papers, who builds on its work? Make a short slide deck."
+];
+
+/** A finished conversation to show first-time visitors. */
+const DEMO_SESSION = "demo-deposits";
+
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const list = window.matchMedia(query);
+    const onChange = () => setMatches(list.matches);
+    onChange();
+    list.addEventListener("change", onChange);
+    return () => list.removeEventListener("change", onChange);
+  }, [query]);
+  return matches;
+}
 
 function getSession(): string {
   // A shared link opens that conversation in this tab without making it this browser's default.
@@ -263,36 +274,150 @@ function UserMessage({ message }: { message: EntryMessage }) {
   );
 }
 
-function AssistantMessage({
-  message,
-  streaming = false,
-  runningTools,
+/** What the agent is doing right now, in plain language. */
+function runStatus({
+  retry,
+  tools,
+  live
+}: {
+  retry: { readonly error: string } | null;
+  tools: readonly PiRunningTool[];
+  live: TranscriptMessage | null;
+}): string {
+  if (retry) return `Retrying after an error: ${retry.error}`;
+  const active = tools.filter((tool) => !tool.parked);
+  if (active.length > 0) {
+    const more = active.length > 1 ? ` (+${active.length - 1} more)` : "";
+    return `${toolStatus(active[0].name)}${more}`;
+  }
+  if (tools.length > 0) {
+    return `Waiting on ${tools.map((tool) => tool.name).join(", ")}…`;
+  }
+  const last = live?.parts.at(-1);
+  if (last?.type === "thinking") return "Thinking…";
+  if (last?.type === "text") return "Writing…";
+  if (last?.type === "tool-call") return toolStatus(last.name);
+  return "Working…";
+}
+
+/**
+ * The agent's side of one turn: its steps folded into one disclosure, then
+ * the answer and the files the turn wrote. While the turn runs, the
+ * disclosure's summary is a live status line, and streamed text shows below.
+ */
+function TurnView({
+  turn,
+  live,
+  status,
+  tools = [],
   artifacts = []
 }: {
-  message: EntryMessage;
-  streaming?: boolean;
-  runningTools: readonly string[];
+  turn: Extract<TranscriptBlock, { kind: "turn" }> | null;
+  /** The streaming message, while this turn runs. */
+  live?: TranscriptMessage | null;
+  /** The live status line; set only while this turn runs. */
+  status?: string;
+  tools?: readonly PiRunningTool[];
   artifacts?: readonly string[];
 }) {
   const openArtifact = useContext(OpenArtifact);
+  const inProgress = status !== undefined;
+  const liveSteps: TurnStep[] = [];
+  const liveText: TranscriptPart[] = [];
+  live?.parts.forEach((part, index) => {
+    if (part.type === "text" || part.type === "image") liveText.push(part);
+    else liveSteps.push({ key: `live-${index}`, part });
+  });
+  const steps = [...(turn?.steps ?? []), ...liveSteps];
+  const finished = new Set(
+    steps.flatMap((step) =>
+      "part" in step && step.part.type === "tool-result" ? [step.part.id] : []
+    )
+  );
+  const outputs = tools.filter((tool) => tool.output);
+  const count = stepCount(steps);
+  const answer = turn?.answer ?? null;
+  const hasSteps = steps.length > 0 || outputs.length > 0;
+  const summary = inProgress
+    ? status
+    : answer
+      ? "How this answer was produced"
+      : "What the agent did";
   return (
     <div className="flex items-start gap-3">
       <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-kumo-brand text-white">
         <BrainIcon size={17} weight="bold" />
       </div>
       <div className="min-w-0 flex-1 space-y-3">
-        {message.parts.map((part, index) => (
-          <AssistantPart
-            key={`${message.id}-${index}`}
-            part={part}
-            running={
-              streaming &&
-              part.type === "tool-call" &&
-              runningTools.includes(part.name)
-            }
-          />
-        ))}
-        {streaming ? <span className="streaming-cursor" /> : null}
+        {hasSteps ? (
+          <details className="group rounded-xl border border-kumo-line bg-kumo-base">
+            <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-3 py-2.5 text-xs focus-visible:outline-2 focus-visible:outline-kumo-brand">
+              {inProgress ? (
+                <GearIcon size={15} className="shrink-0 animate-spin text-kumo-subtle" />
+              ) : (
+                <ListChecksIcon size={15} className="shrink-0 text-kumo-subtle" />
+              )}
+              <span className="min-w-0 flex-1 font-semibold">{summary}</span>
+              <span className="shrink-0 text-kumo-subtle">
+                {count} {count === 1 ? "step" : "steps"}
+              </span>
+              <CaretDownIcon
+                size={13}
+                className="shrink-0 text-kumo-subtle transition-transform group-open:rotate-180"
+              />
+            </summary>
+            <div className="space-y-2 border-t border-kumo-line p-3">
+              {steps.map((step) =>
+                "part" in step ? (
+                  <AssistantPart
+                    key={step.key}
+                    part={step.part}
+                    running={
+                      inProgress &&
+                      step.part.type === "tool-call" &&
+                      !finished.has(step.part.id)
+                    }
+                  />
+                ) : (
+                  <p
+                    key={step.key}
+                    className="rounded-lg bg-kumo-danger/10 px-3 py-2 text-xs text-kumo-danger"
+                  >
+                    {step.error}
+                  </p>
+                )
+              )}
+              {outputs.map((tool) => (
+                <pre
+                  key={tool.callId}
+                  className="max-h-40 overflow-auto rounded-lg bg-kumo-elevated p-2.5 text-xs"
+                >
+                  {tool.output}
+                </pre>
+              ))}
+            </div>
+          </details>
+        ) : inProgress ? (
+          <div className="flex items-center gap-2 rounded-xl border border-kumo-line bg-kumo-base px-3 py-2.5 text-xs">
+            <GearIcon size={15} className="shrink-0 animate-spin text-kumo-subtle" />
+            <span className="min-w-0 flex-1 truncate font-semibold">{status}</span>
+          </div>
+        ) : null}
+        {inProgress && liveText.length > 0 ? (
+          <div className="space-y-3">
+            {liveText.map((part, index) => (
+              <AssistantPart key={`live-text-${index}`} part={part} running={false} />
+            ))}
+            <span className="streaming-cursor" />
+          </div>
+        ) : null}
+        {turn && turn.answerParts.length > 0 ? (
+          <div data-answer className="scroll-mt-16 space-y-3">
+            {turn.answerParts.map((part, index) => (
+              <AssistantPart key={`${turn.id}-answer-${index}`} part={part} running={false} />
+            ))}
+          </div>
+        ) : null}
         {artifacts.length > 0 ? (
           <div className="grid gap-2 sm:grid-cols-2">
             {artifacts.map((path) => (
@@ -300,27 +425,15 @@ function AssistantMessage({
             ))}
           </div>
         ) : null}
-        {message.error ? (
+        {answer?.error ? (
           <div
             role="alert"
             className="rounded-xl bg-kumo-danger/10 px-4 py-3 text-sm text-kumo-danger"
           >
-            {message.error}
+            {answer.error}
           </div>
         ) : null}
       </div>
-    </div>
-  );
-}
-
-function ToolMessage({ message }: { message: EntryMessage }) {
-  return (
-    <div className="ml-11 space-y-2">
-      {message.parts.map((part, index) =>
-        part.type === "tool-result" ? (
-          <ToolResultCard key={`${message.id}-${index}`} part={part} />
-        ) : null
-      )}
     </div>
   );
 }
@@ -331,8 +444,8 @@ function SummaryNotice({ message }: { message: EntryMessage }) {
     .map((part) => (part.type === "text" ? part.text : ""))
     .join("");
   return (
-    <details className="group text-center text-xs text-kumo-inactive">
-      <summary className="cursor-pointer list-none hover:text-kumo-subtle">
+    <details className="group text-center text-xs text-kumo-subtle">
+      <summary className="cursor-pointer list-none hover:text-kumo-default">
         Earlier messages summarized
         <span className="group-open:hidden"> · Show summary</span>
       </summary>
@@ -349,39 +462,26 @@ function SummaryNotice({ message }: { message: EntryMessage }) {
   );
 }
 
+/** A transcript row outside a turn: a user message, notice, summary or gap. */
 function Message({
   message,
-  streaming = false,
-  runningTools,
   loading = false,
-  onFillGap,
-  artifacts = []
+  onFillGap
 }: {
   message: TranscriptMessage;
-  streaming?: boolean;
-  runningTools: readonly string[];
   loading?: boolean;
   onFillGap?: (gap: Extract<TranscriptMessage, { role: "gap" }>) => void;
-  /** Files written during the turn this message ends, shown as cards after it. */
-  artifacts?: readonly string[];
 }) {
   switch (message.role) {
     case "user":
       return <UserMessage message={message} />;
     case "assistant":
-      return (
-        <AssistantMessage
-          message={message}
-          streaming={streaming}
-          runningTools={runningTools}
-          artifacts={artifacts}
-        />
-      );
     case "tool":
-      return <ToolMessage message={message} />;
+      // Grouped into turns by `groupTranscript`.
+      return null;
     case "notice":
       return message.parts.length === 0 ? null : (
-        <p className="text-center text-xs text-kumo-inactive">
+        <p className="text-center text-xs text-kumo-subtle">
           {message.parts
             .map((part) => (part.type === "text" ? part.text : ""))
             .join("")}
@@ -417,8 +517,10 @@ function Sidebar({
 }) {
   return (
     <aside
-      className="flex min-h-0 flex-col border-l border-kumo-line bg-kumo-base"
+      className={SIDE_PANEL_CLASS}
       aria-label="Tools"
+      data-side-panel
+      tabIndex={-1}
     >
       <div className="flex h-[68px] shrink-0 items-center justify-between gap-2 border-b border-kumo-line px-4">
         <Text size="sm" bold>
@@ -457,18 +559,28 @@ function Sidebar({
 function App() {
   const [session, setSession] = useState(getSession);
   const [prompt, setPrompt] = useState("");
-  const [panel, setPanel] = useState<"artifacts" | "tools" | "history" | null>(() =>
-    window.matchMedia("(min-width: 1100px)").matches ? "artifacts" : null
-  );
+  // Closed until the conversation has a file; then it opens on wide screens.
+  const [panel, setPanel] = useState<Panel | null>(null);
   const [openPath, setOpenPath] = useState<string | null>(null);
+  const wide = useMediaQuery(WIDE_QUERY);
   const endRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
   // Distance from the bottom to keep while earlier messages load above.
   const keepFromBottom = useRef<number | null>(null);
   // Whether the reader is at the bottom: new messages scroll into view only
   // then, not while they read earlier ones.
   const following = useRef(true);
   const lastScrollTop = useRef(0);
+  // The session whose saved conversation has been scrolled to its last answer.
+  const landedFor = useRef<string | null>(null);
+  // The session the panel has opened itself for, once it had files.
+  const autoOpenedFor = useRef<string | null>(null);
+  // Focus management for the side panels: where focus came from, and what
+  // to do with it after the next render.
+  const panelOpener = useRef<HTMLElement | null>(null);
+  const focusPanelNext = useRef(false);
+  const restoreFocusFrom = useRef<Panel | null>(null);
   const {
     status,
     messages,
@@ -488,6 +600,7 @@ function App() {
   } = usePiSession(session);
   const runningTools = running_.map((tool) => tool.name);
   const { files, refresh: refreshFiles } = useWorkspaceFiles(session, running);
+  const deliverables = files.filter((f) => isDeliverable(f.path));
   const me = useMe();
   const firstPrompt = messages.find((m) => m.role === "user")?.parts.find((p) => p.type === "text");
   const title = firstPrompt && "text" in firstPrompt ? firstPrompt.text : undefined;
@@ -496,6 +609,66 @@ function App() {
     if (me.user && title) me.touch(session, title);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [me.user?.sub, session, title]);
+
+  const showPanel = (next: Panel) => {
+    const active = document.activeElement;
+    panelOpener.current =
+      active instanceof HTMLElement && active !== document.body ? active : null;
+    focusPanelNext.current = true;
+    setPanel(next);
+  };
+  const closePanel = () => {
+    restoreFocusFrom.current = panel;
+    setPanel(null);
+  };
+  const togglePanel = (next: Panel) => {
+    if (panel === next) closePanel();
+    else showPanel(next);
+  };
+  // Opening a panel moves focus into it; closing one returns focus to
+  // whatever opened it, or else to the header button that toggles it.
+  useEffect(() => {
+    if (panel !== null && focusPanelNext.current) {
+      focusPanelNext.current = false;
+      document.querySelector<HTMLElement>("[data-side-panel]")?.focus();
+    }
+    if (panel === null && restoreFocusFrom.current !== null) {
+      const opener = panelOpener.current;
+      const target = opener?.isConnected
+        ? opener
+        : document.querySelector<HTMLElement>(
+            `[data-panel-toggle="${restoreFocusFrom.current}"]`
+          );
+      restoreFocusFrom.current = null;
+      panelOpener.current = null;
+      target?.focus();
+    }
+  }, [panel, openPath]);
+  // Escape closes the panel: always when it covers the screen, and when
+  // focus is inside it beside the chat.
+  useEffect(() => {
+    if (panel === null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      const element = document.querySelector("[data-side-panel]");
+      if (!wide || element?.contains(document.activeElement)) {
+        event.preventDefault();
+        closePanel();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  });
+  // The first time a conversation has a file, open the panel beside it on
+  // wide screens; afterwards it stays as the reader leaves it.
+  useEffect(() => {
+    if (deliverables.length === 0 || autoOpenedFor.current === session) return;
+    autoOpenedFor.current = session;
+    if (window.matchMedia("(min-width: 1100px)").matches) {
+      setPanel((current) => current ?? "artifacts");
+    }
+  }, [deliverables.length, session]);
+
   const openSession = (id: string) => {
     localStorage.setItem(SESSION_KEY, id);
     following.current = true;
@@ -505,20 +678,21 @@ function App() {
   };
   const openArtifact = (path: string) => {
     setOpenPath(path);
-    setPanel("artifacts");
+    showPanel("artifacts");
     void refreshFiles();
   };
-  // Files written during each turn, attached to the turn's final answer as cards.
+  const blocks = groupTranscript(messages);
+  // Files written during each turn, attached to the turn's answer as cards.
   const turnArtifacts = new Map<string, string[]>();
   {
     let turnStart = 0;
     for (const m of messages) {
       if (m.role === "user") turnStart = m.timestamp;
       if (m.role === "assistant" && m.stopReason && m.stopReason !== "toolUse") {
-        const paths = files
-          .filter((f) => !f.path.includes("/.provenance/") && f.mtime >= turnStart - 1000 && f.mtime <= m.timestamp + 5000)
-          .map((f) => f.path)
-          .sort();
+        const paths = sortDeliverables(
+          deliverables.filter((f) => f.mtime >= turnStart - 1000 && f.mtime <= m.timestamp + 5000),
+          (f) => f.path
+        ).map((f) => f.path);
         if (paths.length) turnArtifacts.set(m.id, paths);
       }
     }
@@ -528,14 +702,28 @@ function App() {
     await navigator.clipboard.writeText(url).catch(() => {});
     window.history.replaceState(null, "", `?s=${session}`);
   };
-  const parkedTools = running_
-    .filter((tool) => tool.parked)
-    .map((tool) => tool.name);
   const newestId = messages.at(-1)?.id;
   const oldestId = messages[0]?.id;
 
+  // A saved conversation opens at the start of its last answer, not the bottom.
+  useLayoutEffect(() => {
+    if (landedFor.current === session || messages.length === 0) return;
+    landedFor.current = session;
+    if (running) return;
+    const scroller = scrollRef.current;
+    const answers = scroller?.querySelectorAll<HTMLElement>("[data-answer]");
+    const last = answers?.[answers.length - 1];
+    if (!scroller || !last) return;
+    last.scrollIntoView({ block: "start" });
+    following.current =
+      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <=
+      BOTTOM_THRESHOLD;
+    lastScrollTop.current = scroller.scrollTop;
+  }, [session, messages.length, running]);
+
   // Follow new messages, not the earlier ones loading above.
   useEffect(() => {
+    if (newestId === undefined && !live && !running) return;
     if (following.current) {
       endRef.current?.scrollIntoView({ behavior: "smooth" });
     }
@@ -562,6 +750,16 @@ function App() {
     }
     if (!loading) keepFromBottom.current = null;
   }, [oldestId, loading]);
+
+  // Screen readers hear when a run starts and ends, not every streamed token.
+  const [announcement, setAnnouncement] = useState("");
+  const previousRun = useRef({ session, running });
+  useEffect(() => {
+    const previous = previousRun.current;
+    previousRun.current = { session, running };
+    if (previous.session !== session || previous.running === running) return;
+    setAnnouncement(running ? "Working…" : "Answer ready");
+  }, [session, running]);
 
   const showEarlier = () => {
     const scroller = scrollRef.current;
@@ -592,7 +790,26 @@ function App() {
     setSession(next);
   };
 
+  /** Put an example question in the composer, ready to edit or send. */
+  const fillExample = (text: string) => {
+    setPrompt(text);
+    requestAnimationFrame(() => {
+      const composer = composerRef.current;
+      composer?.focus();
+      composer?.setSelectionRange(text.length, text.length);
+    });
+  };
+
   const empty = messages.length === 0 && !earlier && !live && !running;
+  const lastBlock = blocks.at(-1);
+  // A run shows on the last turn until it answers; a run that has not
+  // produced a message yet gets a turn of its own.
+  const runTurn =
+    running && lastBlock?.kind === "turn" && lastBlock.answer === null
+      ? lastBlock
+      : null;
+  const runStatusText = running ? runStatus({ retry, tools: running_, live }) : undefined;
+  const fileCount = deliverables.length;
 
   return (
     <OpenArtifact.Provider value={openArtifact}>
@@ -605,11 +822,16 @@ function App() {
             : "grid-cols-1"
       }`}
     >
-      <section className="flex min-h-0 min-w-0 flex-col" aria-label="Chat">
+      <section
+        className="flex min-h-0 min-w-0 flex-col"
+        aria-label="Chat"
+        // A full-screen panel covers the chat: keep focus and readers out of it.
+        inert={!wide && panel !== null}
+      >
         <header className="shrink-0 border-b border-kumo-line bg-kumo-base">
-          <div className="mx-auto flex h-[68px] max-w-3xl items-center justify-between gap-3 px-5">
+          <div className="mx-auto flex h-[68px] max-w-3xl items-center justify-between gap-2 px-3 sm:gap-3 sm:px-5">
             <div className="flex min-w-0 items-center gap-3">
-              <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-kumo-brand text-white">
+              <div className="hidden size-9 shrink-0 items-center justify-center rounded-xl bg-kumo-brand text-white sm:flex">
                 <BrainIcon size={20} weight="bold" />
               </div>
               <div className="min-w-0">
@@ -619,11 +841,14 @@ function App() {
                 </p>
               </div>
             </div>
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-0.5 sm:gap-1.5">
               <Badge variant="secondary" className="hidden sm:inline-flex">
                 {MODEL.split("/").at(-1)}
               </Badge>
-              <Badge variant={connected ? "success" : "secondary"}>
+              <Badge
+                variant={connected ? "success" : "secondary"}
+                className={connected ? "hidden sm:inline-flex" : undefined}
+              >
                 {connected
                   ? "Live"
                   : status === "connecting"
@@ -633,19 +858,24 @@ function App() {
               <Button
                 variant={panel === "artifacts" ? "secondary" : "ghost"}
                 size="sm"
-                aria-label="Artifacts"
+                aria-label={fileCount > 0 ? `Reports & files (${fileCount})` : "Reports & files"}
                 aria-expanded={panel === "artifacts"}
-                onClick={() => setPanel((p) => (p === "artifacts" ? null : "artifacts"))}
-                icon={<FilePlusIcon size={16} />}
+                data-panel-toggle="artifacts"
+                onClick={() => togglePanel("artifacts")}
+                icon={<FilesIcon size={16} />}
               >
-                {files.length > 0 ? `Artifacts (${files.filter((f) => !f.path.includes("/.provenance/")).length})` : "Artifacts"}
+                <span className="hidden sm:inline">
+                  Reports &amp; files{fileCount > 0 ? ` (${fileCount})` : ""}
+                </span>
+                {fileCount > 0 ? <span className="sm:hidden">{fileCount}</span> : null}
               </Button>
               <Button
                 variant={panel === "history" ? "secondary" : "ghost"}
                 shape="square"
                 aria-label="History"
                 aria-expanded={panel === "history"}
-                onClick={() => setPanel((p) => (p === "history" ? null : "history"))}
+                data-panel-toggle="history"
+                onClick={() => togglePanel("history")}
                 icon={<ClockCounterClockwiseIcon size={16} />}
               />
               <Button
@@ -653,7 +883,8 @@ function App() {
                 shape="square"
                 aria-label="Tools"
                 aria-expanded={panel === "tools"}
-                onClick={() => setPanel((p) => (p === "tools" ? null : "tools"))}
+                data-panel-toggle="tools"
+                onClick={() => togglePanel("tools")}
                 icon={<WrenchIcon size={16} />}
               />
               <Button
@@ -677,6 +908,10 @@ function App() {
           </div>
         </header>
 
+        <p className="sr-only" role="status" aria-live="polite">
+          {announcement}
+        </p>
+
         <main
           ref={scrollRef}
           onScroll={onScroll}
@@ -684,25 +919,34 @@ function App() {
         >
           <div className="mx-auto max-w-3xl space-y-5 px-5 py-6">
             {empty ? (
-              <div className="py-10 sm:py-16">
+              <div className="py-2 sm:py-8">
                 <Empty
                   icon={<BrainIcon size={32} />}
                   title="Ask about the Common Fund Data Ecosystem"
-                  description="The agent works from curated CFDE data, CFDE programs' own servers and the web, and records where every number came from. Reports, tables and slides appear under Artifacts."
+                  description="The agent works from curated CFDE data, CFDE programs' own servers and the web, and records where every number came from. Web reports, spreadsheets and slides appear under Reports & files."
                 />
-                <div className="mt-6 flex flex-wrap justify-center gap-2">
-                  {SUGGESTIONS.map((suggestion) => (
-                    <Button
-                      key={suggestion.label}
-                      variant="secondary"
-                      size="sm"
-                      icon={suggestion.icon}
-                      disabled={!connected}
-                      onClick={() => setPrompt(suggestion.value)}
+                <div className="mx-auto mt-6 max-w-xl space-y-2">
+                  <p className="text-xs font-medium text-kumo-subtle">
+                    Try an example question. It goes into the box below, where you can edit it before sending.
+                  </p>
+                  {EXAMPLES.map((example) => (
+                    <button
+                      key={example}
+                      type="button"
+                      onClick={() => fillExample(example)}
+                      className="block w-full rounded-xl border border-kumo-line bg-kumo-base px-4 py-3 text-left text-sm leading-6 shadow-sm transition hover:border-kumo-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-kumo-brand"
                     >
-                      {suggestion.label}
-                    </Button>
+                      {example}
+                    </button>
                   ))}
+                  <p className="pt-2 text-center text-sm">
+                    <a
+                      href={`?s=${DEMO_SESSION}`}
+                      className="font-medium text-kumo-link underline underline-offset-2"
+                    >
+                      See an example conversation
+                    </a>
+                  </p>
                 </div>
               </div>
             ) : null}
@@ -721,52 +965,35 @@ function App() {
               </div>
             ) : null}
 
-            {messages.map((message) => (
-              <Message
-                key={message.id}
-                message={message}
-                runningTools={runningTools}
-                loading={loading}
-                onFillGap={fillGap}
-                artifacts={turnArtifacts.get(message.id)}
-              />
-            ))}
-
-            {live ? (
-              <Message message={live} streaming runningTools={runningTools} />
-            ) : null}
-
-            {running && !live ? (
-              <div className="flex items-start gap-3">
-                <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-kumo-brand text-white">
-                  <BrainIcon size={17} weight="bold" />
-                </div>
-                <Surface className="rounded-xl px-4 py-3 ring ring-kumo-line">
-                  <div className="flex items-center gap-2 text-sm text-kumo-subtle">
-                    <GearIcon size={15} className="animate-spin" />
-                    {retry
-                      ? `Retrying: ${retry.error}`
-                      : parkedTools.length > 0 &&
-                          parkedTools.length === runningTools.length
-                        ? `${parkedTools.join(", ")} waiting`
-                        : runningTools.length > 0
-                          ? `Running ${runningTools.join(", ")}`
-                          : "Waiting for the model"}
-                  </div>
-                </Surface>
-              </div>
-            ) : null}
-
-            {running_.map((tool) =>
-              tool.output ? (
-                <pre
-                  key={tool.callId}
-                  className="ml-11 max-h-40 overflow-auto rounded-lg bg-kumo-elevated p-2.5 text-xs"
-                >
-                  {tool.output}
-                </pre>
-              ) : null
+            {blocks.map((block) =>
+              block.kind === "message" ? (
+                <Message
+                  key={block.message.id}
+                  message={block.message}
+                  loading={loading}
+                  onFillGap={fillGap}
+                />
+              ) : (
+                <TurnView
+                  key={block.id}
+                  turn={block}
+                  artifacts={block.answer ? turnArtifacts.get(block.answer.id) : undefined}
+                  {...(block === runTurn
+                    ? { live, status: runStatusText, tools: running_ }
+                    : {})}
+                />
+              )
             )}
+
+            {running && runTurn === null ? (
+              <TurnView
+                key="run"
+                turn={null}
+                live={live}
+                status={runStatusText}
+                tools={running_}
+              />
+            ) : null}
 
             {queued > 0 ? (
               <p className="ml-11 text-xs text-kumo-subtle">
@@ -793,10 +1020,18 @@ function App() {
               event.preventDefault();
               submit();
             }}
-            className="mx-auto max-w-3xl px-5 pt-4"
+            className="mx-auto max-w-3xl px-5 pt-3"
           >
-            <div className="flex items-end gap-3 rounded-xl border border-kumo-line bg-kumo-base p-3 shadow-sm transition-shadow focus-within:border-transparent focus-within:ring-2 focus-within:ring-kumo-ring">
+            <label
+              htmlFor="composer"
+              className="mb-1.5 block text-xs font-medium text-kumo-subtle"
+            >
+              Ask the CFDE Atlas agent
+            </label>
+            <div className="flex items-end gap-3 rounded-xl border border-kumo-line bg-kumo-base p-3 shadow-sm transition-shadow focus-within:border-kumo-brand focus-within:ring-2 focus-within:ring-kumo-brand">
               <InputArea
+                id="composer"
+                ref={composerRef}
                 value={prompt}
                 onValueChange={setPrompt}
                 onKeyDown={(event) => {
@@ -810,7 +1045,6 @@ function App() {
                     ? "Queue a follow-up, or steer the running turn"
                     : "Ask about CFDE programs, data, reuse or impact"
                 }
-                aria-label="Message the CFDE Atlas agent"
                 disabled={!connected}
                 rows={2}
                 className="flex-1 !bg-transparent !shadow-none !ring-0 !outline-none focus:!ring-0"
@@ -850,7 +1084,7 @@ function App() {
             </div>
           </form>
           <div className="flex items-center justify-center gap-2 px-5 py-3">
-            <span className="hidden text-[10px] text-kumo-inactive sm:inline">
+            <span className="hidden text-[11px] text-kumo-subtle sm:inline">
               Enter to send · Shift+Enter for a new line
             </span>
             <span className="hidden text-kumo-line sm:inline">·</span>
@@ -863,7 +1097,7 @@ function App() {
         <Sidebar
           tools={catalog}
           activeTools={runningTools}
-          onClose={() => setPanel(null)}
+          onClose={closePanel}
         />
       ) : panel === "history" ? (
         <HistoryPanel
@@ -872,7 +1106,7 @@ function App() {
           current={session}
           onOpen={openSession}
           onHide={me.hide}
-          onClose={() => setPanel(null)}
+          onClose={closePanel}
         />
       ) : panel === "artifacts" ? (
         <ArtifactPanel
@@ -881,7 +1115,7 @@ function App() {
           openPath={openPath}
           onOpen={setOpenPath}
           onRefresh={() => void refreshFiles()}
-          onClose={() => setPanel(null)}
+          onClose={closePanel}
         />
       ) : null}
     </div>
