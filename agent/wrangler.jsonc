@@ -13,6 +13,8 @@
     { "pattern": "cfde-atlas-files.cancerdatasci.org", "custom_domain": true }
   ],
   "ai": { "binding": "AI", "remote": true },
+  // Cloudflare Artifacts: one git repo per saved (signed-in) conversation, pushed after each answer.
+  "artifacts": [{ "binding": "ARTIFACTS", "namespace": "cfde-atlas" }],
   // Browser Rendering, for render_pdf.
   "browser": { "binding": "BROWSER" },
   // `exec` runs JavaScript in Dynamic Workers minted through this.

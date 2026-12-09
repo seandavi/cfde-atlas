@@ -88,9 +88,33 @@ export function setFilesOrigin(origin: string) {
   filesOrigin = origin;
 }
 
-export function fileUrl(session: string, path: string, download = false): string {
+export function fileUrl(session: string, path: string, download = false, rev?: string | null): string {
   const rel = path.replace(/^\/workspace\//, "").split("/").map(encodeURIComponent).join("/");
-  return `${filesOrigin}/files/${session}/${rel}${download ? "?download" : ""}`;
+  const q = [rev ? `rev=${rev}` : "", download ? "download" : ""].filter(Boolean).join("&");
+  return `${filesOrigin}/files/${session}/${rel}${q ? `?${q}` : ""}`;
+}
+
+export type Version = { oid: string; message: string; at: number };
+
+/** The committed versions of one file (one per answer that changed it), newest first. */
+function useVersions(session: string, path: string | undefined, mtime: number | undefined) {
+  const [versions, setVersions] = useState<Version[]>([]);
+  useEffect(() => {
+    setVersions([]);
+    if (!path) return;
+    let cancelled = false;
+    const rel = path.replace(/^\/workspace\//, "");
+    fetch(`/api/sessions/${session}/versions?path=${encodeURIComponent(rel)}`)
+      .then((r): Promise<Version[]> | Version[] => (r.ok ? (r.json() as Promise<Version[]>) : []))
+      .then((v) => {
+        if (!cancelled) setVersions(v);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [session, path, mtime]);
+  return versions;
 }
 
 export function fileIcon(path: string, size = 16): ReactNode {
@@ -233,9 +257,10 @@ type Loaded =
   | { kind: "text"; text: string }
   | { kind: "sheets"; sheets: { name: string; rows: string[][] }[] };
 
-function Viewer({ session, file }: { session: string; file: WorkspaceFile }) {
+function Viewer({ session, file, rev }: { session: string; file: WorkspaceFile; rev: string | null }) {
   const ext = extOf(file.path);
-  const url = fileUrl(session, file.path);
+  const url = fileUrl(session, file.path, false, rev);
+  const bust = `${url.includes("?") ? "&" : "?"}v=${rev ?? file.mtime}`;
   const framed = ["html", "htm", "svg"].includes(ext);
   const image = ["png", "jpg", "jpeg", "gif", "webp"].includes(ext);
   const binary = ["pdf", "pptx", "docx", "zip"].includes(ext);
@@ -248,7 +273,7 @@ function Viewer({ session, file }: { session: string; file: WorkspaceFile }) {
     setLoaded({ kind: "loading" });
     (async () => {
       try {
-        const res = await fetch(`${url}?v=${file.mtime}`);
+        const res = await fetch(`${url}${bust}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         if (ext === "xlsx") {
           const XLSX = await import("xlsx");
@@ -269,20 +294,20 @@ function Viewer({ session, file }: { session: string; file: WorkspaceFile }) {
     return () => {
       cancelled = true;
     };
-  }, [url, ext, file.mtime, framed, image, binary]);
+  }, [url, bust, ext, framed, image, binary]);
 
   if (framed)
     return (
       <iframe
-        key={`${file.path}-${file.mtime}`}
+        key={`${file.path}-${rev ?? file.mtime}`}
         title={displayName(file.path)}
-        src={`${url}?v=${file.mtime}`}
+        src={`${url}${bust}`}
         sandbox="allow-scripts allow-downloads"
         className="h-full w-full rounded-lg bg-white ring ring-kumo-line"
       />
     );
   if (image)
-    return <img src={`${url}?v=${file.mtime}`} alt={displayName(file.path)} className="max-w-full rounded-lg" />;
+    return <img src={`${url}${bust}`} alt={displayName(file.path)} className="max-w-full rounded-lg" />;
   if (binary)
     return (
       <Empty
@@ -432,6 +457,9 @@ export function ArtifactPanel({
   onClose: () => void;
 }) {
   const open = openPath ? files.find((f) => f.path === openPath) : undefined;
+  const versions = useVersions(session, open?.path, open?.mtime);
+  const [rev, setRev] = useState<string | null>(null);
+  useEffect(() => setRev(null), [openPath]);
   const visible = sortDeliverables(
     files.filter((f) => isDeliverable(f.path)),
     (f) => f.path
@@ -479,7 +507,7 @@ export function ArtifactPanel({
                 variant="ghost"
                 size="sm"
                 title="Open in a new tab"
-                onClick={() => window.open(fileUrl(session, open.path), "_blank", "noopener")}
+                onClick={() => window.open(fileUrl(session, open.path, false, rev), "_blank", "noopener")}
                 icon={<ArrowSquareOutIcon size={16} />}
               >
                 Open
@@ -487,7 +515,7 @@ export function ArtifactPanel({
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => window.open(fileUrl(session, open.path, true))}
+                onClick={() => window.open(fileUrl(session, open.path, true, rev))}
                 icon={<DownloadSimpleIcon size={16} />}
               >
                 Download
@@ -516,13 +544,31 @@ export function ArtifactPanel({
                 {displayName(open.path)} · {humanSize(open.size)} · updated {new Date(open.mtime).toLocaleTimeString()}
               </p>
             </div>
+            {versions.length > 1 ? (
+              <label className="flex shrink-0 items-center gap-1.5 text-xs text-kumo-subtle">
+                <span className="hidden sm:inline">Version</span>
+                <select
+                  className="max-w-[13rem] rounded-md border border-kumo-line bg-kumo-base px-2 py-1 text-xs text-kumo-default"
+                  value={rev ?? ""}
+                  onChange={(e) => setRev(e.target.value || null)}
+                  aria-label="Version of this file"
+                >
+                  <option value="">Latest</option>
+                  {versions.map((v, i) => (
+                    <option key={v.oid} value={v.oid}>
+                      {`${i === 0 ? "Newest" : `v${versions.length - i}`} · ${new Date(v.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} · ${v.message.replace(/^Answer to: /, "").slice(0, 48)}`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
           </div>
         ) : null}
       </div>
       <div className="min-h-0 min-w-0 flex-1 overflow-auto p-3">
         {open ? (
           <div className="h-full min-w-0">
-            <Viewer session={session} file={open} />
+            <Viewer session={session} file={open} rev={rev} />
           </div>
         ) : visible.length === 0 && !ledger ? (
           <Empty

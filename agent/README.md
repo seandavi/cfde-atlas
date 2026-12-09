@@ -18,6 +18,7 @@ It started from Cloudflare's Pi harness example (`cloudflare/agents` `examples/n
 | `render_pdf` (Browser Rendering, offline) | `src/pdf.ts` |
 | Provenance ledger: every tool call appended to `/workspace/.provenance/ledger.jsonl` with source kind and result digest | `src/provenance.ts` |
 | Workspace tools: read, write, edit, ls, find, grep, delete, exec (JS + git) | `src/workspace.ts` |
+| Versions: a git commit of `/workspace` after every answered run (message = the prompt), a per-file version picker in the panel (`/api/sessions/:id/versions`, `?rev=` on files), and for conversations a signed-in user saves, a push to a Cloudflare Artifacts repo `atlas-<session>` in namespace `cfde-atlas` | `src/versions.ts` |
 
 ## Develop and deploy
 

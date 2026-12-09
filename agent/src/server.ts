@@ -22,6 +22,7 @@ import { createProvenanceExtension, LEDGER, ledgerInfo, ledgerJsonl } from "./pr
 import { webFetchTool } from "agents/webfetch/pi";
 import { webSearchTool } from "agents/websearch/pi";
 import { createPdfTool } from "./pdf";
+import { createVersionsExtension, fileAt, pushToArtifacts, versionsOf, type Version } from "./versions";
 import { createWorkspaceTools } from "./workspace";
 
 /** AI Gateway catalog id (unified billing on the account's `default` gateway). */
@@ -66,6 +67,7 @@ export class PiAgent extends DurableObject<Env> {
         ]
       });
       this.registry.install(createProvenanceExtension(this.ctx.storage.sql));
+      this.registry.install(createVersionsExtension(this.workspace, () => this.#pushVersions()));
       // CFDE MCP servers: our curated data up front, other programs' servers deferred
       // behind tool_search (GlyGen alone has 54 tools).
       for (const ext of await createMcpExtensions(MCP_SERVERS, (server, error) =>
@@ -143,6 +145,47 @@ export class PiAgent extends DurableObject<Env> {
     }
   }
 
+  /** Versions of one workspace file (path relative to /workspace), newest first. */
+  async versions(path: string): Promise<Version[]> {
+    return versionsOf(this.workspace, path.replace(/^\/?workspace\//, ""));
+  }
+
+  /** A workspace file as of commit `oid`. */
+  async fileVersion(oid: string, path: string): Promise<Uint8Array | null> {
+    return fileAt(this.workspace, oid, path.replace(/^\/?workspace\//, ""));
+  }
+
+  /**
+   * Keep this conversation's history in Cloudflare Artifacts from now on. Called when a
+   * signed-in user saves the conversation; anonymous conversations stay local only.
+   */
+  async enableArtifacts(): Promise<void> {
+    await this.ctx.storage.put("artifacts_enabled", true);
+    await this.#pushVersions();
+  }
+
+  /** Where this conversation's history lives in Artifacts, if anywhere. */
+  async artifactsInfo(): Promise<{ enabled: boolean; remote: string | null; error: string | null }> {
+    return {
+      enabled: Boolean(await this.ctx.storage.get("artifacts_enabled")),
+      remote: ((await this.ctx.storage.get("artifacts_remote")) as string | undefined) ?? null,
+      error: ((await this.ctx.storage.get("artifacts_error")) as string | undefined) ?? null
+    };
+  }
+
+  async #pushVersions(): Promise<void> {
+    if (!this.env.ARTIFACTS || !(await this.ctx.storage.get("artifacts_enabled"))) return;
+    try {
+      const name = `atlas-${(this.ctx.id.name ?? this.ctx.id.toString()).replace(/[^\w.-]/g, "-")}`.slice(0, 100);
+      const pushed = await pushToArtifacts(this.workspace, this.env.ARTIFACTS, name);
+      if (pushed) await this.ctx.storage.put("artifacts_remote", pushed.remote);
+      await this.ctx.storage.delete("artifacts_error");
+    } catch (error) {
+      console.warn("artifacts push failed", error);
+      await this.ctx.storage.put("artifacts_error", String(error).slice(0, 500));
+    }
+  }
+
   /** Host startup, after the harness has opened pi. */
   async onStart(): Promise<void> {
     await this.sockets.reattach();
@@ -150,7 +193,7 @@ export class PiAgent extends DurableObject<Env> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     // Artifacts are served only from the separate files host, never from the app's origin.
     if (url.hostname === env.FILES_HOST) {
@@ -162,7 +205,10 @@ export default {
       } catch {
         return new Response("Bad path", { status: 400 });
       }
-      const bytes = await env.PiAgent.getByName(file[1]).file(path);
+      // `rev` = a workspace commit (version list in the panel); `v` is only a cache-buster.
+      const rev = url.searchParams.get("rev");
+      const agent = env.PiAgent.getByName(file[1]);
+      const bytes = rev && /^[0-9a-f]{7,40}$/.test(rev) ? await agent.fileVersion(rev, path) : await agent.file(path);
       if (!bytes) return new Response("Not found", { status: 404 });
       return fileResponse(path, bytes, url.searchParams.has("download"));
     }
@@ -182,13 +228,33 @@ export default {
         const body = (await request.json().catch(() => ({}))) as { id?: string; title?: string; hide?: boolean };
         if (!body.id || !/^[\w-]{1,100}$/.test(body.id)) return Response.json({ error: "bad id" }, { status: 400 });
         if (body.hide) await history.hide(body.id);
-        else await history.touch(body.id, body.title ?? null);
+        else {
+          await history.touch(body.id, body.title ?? null);
+          // A signed-in user's conversation keeps its history in Artifacts.
+          ctx.waitUntil(env.PiAgent.getByName(body.id).enableArtifacts().catch(() => {}));
+        }
       }
       return Response.json({ user, sessions: await history.list(), signInAvailable: true });
     }
     // Artifact panel: list a session's workspace, and serve its files (sandboxed).
     const list = url.pathname.match(/^\/api\/sessions\/([\w-]{1,100})\/files$/);
     if (list) return Response.json(await env.PiAgent.getByName(list[1]).files());
+    // Operator route: keep a conversation in Artifacts without a signed-in user
+    // (authorized with the session-signing secret; used for checks and for saving demos).
+    const keep = url.pathname.match(/^\/api\/sessions\/([\w-]{1,100})\/artifacts$/);
+    if (keep && request.method === "POST") {
+      if (!env.SESSION_SECRET || request.headers.get("authorization") !== `Bearer ${env.SESSION_SECRET}`)
+        return new Response("Forbidden", { status: 403 });
+      await env.PiAgent.getByName(keep[1]).enableArtifacts();
+      return Response.json(await env.PiAgent.getByName(keep[1]).artifactsInfo());
+    }
+    const vers = url.pathname.match(/^\/api\/sessions\/([\w-]{1,100})\/versions$/);
+    if (vers) {
+      const path = url.searchParams.get("path") ?? "";
+      if (!path || path.split("/").some((seg) => seg === ".." || seg.startsWith(".")))
+        return Response.json({ error: "bad path" }, { status: 400 });
+      return Response.json(await env.PiAgent.getByName(vers[1]).versions(path));
+    }
     if (url.pathname === "/api/config") return Response.json({ filesOrigin: `https://${env.FILES_HOST}` });
     if (url.pathname === "/api/session") {
       // A fresh session id for the client to open its WebSocket against.

@@ -4,6 +4,7 @@ interface __BaseEnv_Env {
   LOADER: WorkerLoader;
   AI: Ai;
   BROWSER: Fetcher;
+  ARTIFACTS?: Artifacts;
   MODEL_ID: string;
   AI_GATEWAY: string;
   SESSION_BUDGET_USD: string;
