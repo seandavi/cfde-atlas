@@ -46,7 +46,8 @@ Checked against vendor docs on 2026-12-09; † marks claims from memory that wer
 | **HTML → PDF** | Browser Rendering † | Chromium in Cloud Run | Chromium | Cloudflare easiest; all work |
 | **Model access** | AI Gateway (routing, logging, caching, rate limits †) in front of any provider | Vertex: Gemini and Claude on GCP billing, with quotas | LiteLLM | **GCP for billing and purchasing.** AI Gateway can front Vertex † |
 | **MCP registry / governance** | Can host MCP servers on Workers † | Agent Registry (catalog of MCP servers and agents) + Agent Gateway (enterprise policy) | agentgateway at `cfde-mcp.cancerdatasci.org`, already running, with telemetry into ClickHouse | **Local**: already built, and its telemetry is itself a CFDE metric |
-| **Our data** (Postgres, ETL, graph) | No direct path (Tunnel and Hyperdrive are blocked); reached as MCP over public HTTPS | Same: MCP over HTTPS | Native | **Local**, exposed through MCP |
+| **Our data** (Postgres, ETL, graph) | No direct path (Tunnel and Hyperdrive are blocked); reached as MCP over public HTTPS | Same: MCP over HTTPS | Native | **Local**, exposed through a Python MCP server (seandavi/cfde-atlas-etl#96) |
+| **Serving copy for agent SQL** (deferred) | A PlanetScale database (managed, public) reached through Hyperdrive, filled by an ETL publish step (`analytics.*` as tables, `graph.*`, mentions) | Cloud SQL | — | Deferred; see revisit triggers |
 | **Auth** | — (Access ruled out) | Identity Platform / IAP † | Authentik (`id.cancerdatasci.org`) | **Local** |
 | **Web frontend** | Workers via OpenNext (`deploy/cloudflare/` placeholder) | Cloud Run | Next.js behind Traefik (today) | Any; stays local for now |
 | **Observability** | Workers logs, AI Gateway logs | Cloud Logging / Trace (OpenTelemetry) | Vector → ClickHouse (platform standard) | Pi Durable emits OpenTelemetry; **send it to ClickHouse** from any host |
@@ -64,7 +65,7 @@ Other options considered:
 
 - **Local:**
   - Postgres, ETL and the `graph` schema;
-  - MCP servers for our data;
+  - MCP servers for our data: a Python/FastMCP container with no auth for now (seandavi/cfde-atlas-etl#96);
   - agentgateway, fronting our servers and other CFDE teams';
   - Authentik, ClickHouse telemetry, and the Next.js frontend for now.
 - **Cloudflare:**
@@ -95,4 +96,5 @@ Add GCP, or change hosts, when any of these holds:
 1. Model billing is easier through a grant's GCP project, or an institution requires Vertex.
 2. A sandbox workload (Quarto/R notebooks, large Python jobs) exceeds what Cloudflare Sandboxes handle well.
 3. Controlled-access data or a compliance requirement (HIPAA, VPC Service Controls) enters scope.
-4. Pi Durable's API churn costs more than its durability saves; the fallback is the Hatchet self-hosted path or AI SDK `WorkflowAgent` on Vercel.
+4. Agent round trips to onclappc02 become a latency or availability problem. Then publish a serving copy to PlanetScale and reach it through Hyperdrive; the MCP server can then run as a Worker without changing its tools. First check that PlanetScale runs Postgres, not MySQL/Vitess, and that onclappc02 can make outbound connections to its database port.
+5. Pi Durable's API churn costs more than its durability saves; the fallback is the Hatchet self-hosted path or AI SDK `WorkflowAgent` on Vercel.
