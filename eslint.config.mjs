@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // The agent Worker has its own toolchain (agent/package.json).
+    "agent/**",
   ]),
   // Ban parent-relative imports in non-test code. The @/ alias covers
   // every source path; reach-up imports are a drift smell. Test files
