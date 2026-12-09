@@ -3,6 +3,7 @@
 interface __BaseEnv_Env {
   LOADER: WorkerLoader;
   AI: Ai;
+  MODEL_ID: string;
   PiAgent: DurableObjectNamespace<import("./src/server").PiAgent>;
 }
 declare namespace Cloudflare {

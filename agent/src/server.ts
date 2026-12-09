@@ -11,14 +11,17 @@ import { Lifecycle } from "agents/lifecycle";
 import { createAI } from "agents/models/pi-ai";
 import { WebSockets } from "agents/websockets";
 import { PiSessionSockets } from "./sockets";
+import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
+import { MCP_SERVERS, PREAMBLE } from "./grounding";
+import { createMcpExtensions } from "./mcp";
+import { createProvenanceExtension } from "./provenance";
+import { webFetch } from "./web";
 import { createWorkspaceTools } from "./workspace";
 
-const MODEL_ID = "@cf/deepseek-ai/deepseek-v4.1-flash-1017";
+/** AI Gateway catalog id (unified billing on the account's `default` gateway). */
+const DEFAULT_MODEL_ID = "anthropic/claude-opus-5.5";
 
-const PREAMBLE =
-  "You are a concise playground assistant. You have a durable workspace at /workspace: read, write, edit, delete, list (ls), find and grep files there, and run JavaScript modules in it with exec, which can also use git. Paths are absolute. Use tools whenever they can answer the request, and explain their results plainly.";
-
-/** Playable pi session backed by one Durable Object. */
+/** One CFDE Atlas conversation, backed by one Durable Object. */
 export class PiAgent extends DurableObject<Env> {
   // Workers AI and AI Gateway over the AI binding, as a pi-ai provider.
   readonly ai = createAI({ binding: this.env.AI });
@@ -41,12 +44,26 @@ export class PiAgent extends DurableObject<Env> {
   readonly registry = createRegistry();
   readonly harness = new PiHarness({
     harness: async ({ storage, context, onWake }) => {
-      // pi's own extension: the system prompt and the workspace tools.
+      // The system prompt, workspace tools and web fetch.
       this.registry.install({
-        name: "playground",
+        name: "cfde-atlas",
         sections: [{ key: "preamble", render: () => PREAMBLE, tag: false }],
-        tools: createWorkspaceTools(this.workspace)
+        tools: [...createWorkspaceTools(this.workspace), webFetch]
       });
+      this.registry.install(createProvenanceExtension(this.workspace));
+      // CFDE MCP servers: our curated data up front, other programs' servers deferred
+      // behind tool_search (GlyGen alone has 54 tools).
+      for (const ext of await createMcpExtensions(MCP_SERVERS, (server, error) =>
+        console.warn(`MCP server ${server} unavailable`, error)
+      )) {
+        const curated = MCP_SERVERS.find((s) => `mcp:${s.id}` === ext.name)?.curated;
+        this.registry.install(
+          curated
+            ? ext
+            : { ...ext, tools: (ext.tools ?? []).map((t) => ({ ...t, deferred: true as const })) }
+        );
+      }
+      this.registry.install(createToolSearchExtension());
       const models = createModels();
       models.setProvider(this.ai.provider);
       return Harness.open(
@@ -65,7 +82,7 @@ export class PiAgent extends DurableObject<Env> {
         context
       );
     },
-    defaults: { model: this.ai(MODEL_ID), thinkingLevel: "low" }
+    defaults: { model: this.ai(this.env.MODEL_ID || DEFAULT_MODEL_ID), thinkingLevel: "medium" }
   });
 
   // App glue, not the harness: how this app puts sessions on a socket.
