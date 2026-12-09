@@ -4,12 +4,20 @@ interface __BaseEnv_Env {
   LOADER: WorkerLoader;
   AI: Ai;
   MODEL_ID: string;
+  AI_GATEWAY: string;
+  SESSION_BUDGET_USD: string;
+  FILES_HOST: string;
+  OIDC_ISSUER: string;
+  OIDC_CLIENT_ID: string;
+  OIDC_CLIENT_SECRET?: string;
+  SESSION_SECRET?: string;
+  UserHistory: DurableObjectNamespace<import("./src/history").UserHistory>;
   PiAgent: DurableObjectNamespace<import("./src/server").PiAgent>;
 }
 declare namespace Cloudflare {
   interface GlobalProps {
     mainModule: typeof import("./src/server");
-    durableNamespaces: "PiAgent";
+    durableNamespaces: "PiAgent" | "UserHistory";
   }
   interface Env extends __BaseEnv_Env {}
 }

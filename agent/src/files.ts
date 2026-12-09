@@ -37,9 +37,26 @@ export function safePath(path: string): string {
   return clean;
 }
 
+/** Reject hidden files (.git, dotfiles) and any symlink along the path. */
+export async function servablePath(workspace: Workspace, path: string): Promise<string> {
+  const parts = path.split("/").filter(Boolean);
+  if (parts.some((seg) => seg.startsWith("."))) throw new Error("hidden path");
+  let prefix = "";
+  for (const seg of parts) {
+    prefix += `/${seg}`;
+    if ((await workspace.fs.lstat(prefix)).isSymbolicLink) throw new Error("symlink");
+  }
+  return path;
+}
+
 export async function listFiles(workspace: Workspace): Promise<WorkspaceFile[]> {
-  const found = await workspace.fs.find("/workspace", undefined, { limit: 2000 });
-  const files = found.filter((e) => e.type === "file" && !e.path.includes("/.git/"));
+  let found: Awaited<ReturnType<typeof workspace.fs.find>>;
+  try {
+    found = await workspace.fs.find("/workspace", undefined, { limit: 2000 });
+  } catch {
+    return []; // a new conversation has no /workspace yet
+  }
+  const files = found.filter((e) => e.type === "file" && !e.path.split("/").some((seg) => seg.startsWith(".")));
   const out = await Promise.all(
     files.map(async (e) => {
       const st = await workspace.fs.stat(e.path);
@@ -59,13 +76,19 @@ export async function readFileBytes(workspace: Workspace, path: string): Promise
  * no access to the app), so agent-written pages can run scripts but nothing else.
  */
 export function fileResponse(path: string, bytes: Uint8Array, download: boolean): Response {
+  // Served from a separate host (FILES_HOST) with no cookies. The CSP gives an opaque origin
+  // and denies all network access, so an agent-written page can run its own inline script
+  // and draw charts but cannot send anything anywhere or open windows.
   const headers = new Headers({
     "content-type": contentType(path),
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
     "content-security-policy":
-      "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads; default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval' https:; frame-ancestors 'self'"
+      "sandbox allow-scripts allow-downloads; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors https://cfde-atlas-agent.cancerdatasci.org http://localhost:5173"
   });
+  // The app reads CSV, Markdown and XLSX across origins to render them in the panel.
+  headers.set("access-control-allow-origin", "https://cfde-atlas-agent.cancerdatasci.org");
   if (download) headers.set("content-disposition", `attachment; filename="${path.split("/").pop()}"`);
   return new Response(bytes as unknown as BodyInit, { headers });
 }

@@ -41,6 +41,6 @@ Provenance matters more than polish. Every tool call you make is logged automati
 
 Deliverables go in /workspace as files, which the user sees as artifact cards and opens in a side panel:
 - Data you derive: CSV (\`write\` or exec). Excel workbooks: \`write_xlsx\`. Slide decks: \`write_pptx\`. Never hand-build Office files in exec.
-- Analyses: Markdown. Reports: a single self-contained HTML file (inline CSS, inline SVG charts, no external scripts or fonts, so it renders behind institutional firewalls), with a Sources section listing provenance call_ids.
+- Analyses: Markdown. Reports: a single self-contained HTML file with a Sources section listing provenance call_ids. Reports are shown sandboxed with all network access blocked, so inline everything: CSS, data and charts. Draw charts as inline SVG with a viewBox and width:100% so they scale on phones; no external scripts, fonts or images.
 - Use exec (JavaScript in a sandbox) for calculations and to build text files; it has no network, so fetch data with tools first and pass it in.
 Keep answers in chat short: the key finding, caveats, and which files you wrote.`;
