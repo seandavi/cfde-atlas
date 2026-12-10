@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Render a document's pages as images, for preview_document (#92).
+
+PPTX/DOCX/XLSX go to PDF through LibreOffice; PDF pages become PNGs through pdftoppm. Prints
+one JSON object on stdout: {"pages": <page count>, "images": [{"page", "mime", "data"}]}, with
+base64 image data. Work files stay in a temporary directory outside /workspace, so nothing
+here is synced back to the conversation. The caller (src/sandbox.ts) chooses the page range
+and size and enforces the caps on what reaches the model.
+"""
+import argparse
+import base64
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+OFFICE = {".pptx", ".docx", ".xlsx"}
+
+
+def fail(message: str) -> None:
+    print(json.dumps({"error": message}))
+    sys.exit(1)
+
+
+def to_pdf(source: pathlib.Path, work: pathlib.Path) -> pathlib.Path:
+    if source.suffix.lower() == ".pdf":
+        return source
+    run = subprocess.run(
+        [
+            "soffice", "--headless", "--norestore", "--nolockcheck",
+            f"-env:UserInstallation=file://{work}/lo-profile",
+            "--convert-to", "pdf", "--outdir", str(work), str(source),
+        ],
+        capture_output=True, text=True, timeout=180,
+    )
+    pdf = work / f"{source.stem}.pdf"
+    if not pdf.exists():
+        fail(f"LibreOffice could not convert {source.name}: {(run.stderr or run.stdout).strip()[-500:]}")
+    return pdf
+
+
+def page_count(pdf: pathlib.Path) -> int:
+    info = subprocess.run(["pdfinfo", str(pdf)], capture_output=True, text=True, timeout=60)
+    match = re.search(r"^Pages:\s+(\d+)", info.stdout, re.M)
+    if not match:
+        fail(f"pdfinfo could not read {pdf.name}: {info.stderr.strip()[-500:]}")
+    return int(match.group(1))
+
+
+def render(pdf: pathlib.Path, page: int, out: pathlib.Path, scale_to: int, fmt: str) -> pathlib.Path:
+    prefix = out / f"p{page}-{fmt}-{scale_to}"
+    args = ["pdftoppm", "-f", str(page), "-l", str(page), "-scale-to", str(scale_to), "-singlefile"]
+    args += ["-png"] if fmt == "png" else ["-jpeg", "-jpegopt", "quality=75"]
+    subprocess.run([*args, str(pdf), str(prefix)], check=True, capture_output=True, timeout=120)
+    return prefix.with_suffix(".png" if fmt == "png" else ".jpg")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("path")
+    parser.add_argument("--first", type=int, default=1)
+    parser.add_argument("--last", type=int, required=True)
+    parser.add_argument("--scale-to", type=int, default=1024)
+    parser.add_argument("--max-image-bytes", type=int, default=700_000)
+    args = parser.parse_args()
+
+    source = pathlib.Path(args.path)
+    if not source.is_file():
+        fail(f"{source} does not exist")
+    if source.suffix.lower() not in OFFICE | {".pdf"}:
+        fail(f"{source.suffix} is not supported: use .pptx, .docx, .xlsx or .pdf")
+
+    with tempfile.TemporaryDirectory(prefix="preview-") as tmp:
+        work = pathlib.Path(tmp)
+        pdf = to_pdf(source, work)
+        pages = page_count(pdf)
+        images = []
+        for page in range(max(1, args.first), min(pages, args.last) + 1):
+            # PNG keeps slide text sharp; a page too large for the cap falls back to JPEG, then to
+            # a smaller JPEG.
+            for fmt, scale in (("png", args.scale_to), ("jpeg", args.scale_to), ("jpeg", args.scale_to // 2)):
+                image = render(pdf, page, work, scale, fmt)
+                data = image.read_bytes()
+                if len(data) <= args.max_image_bytes:
+                    break
+            images.append({
+                "page": page,
+                "mime": "image/png" if fmt == "png" else "image/jpeg",
+                "data": base64.b64encode(data).decode("ascii"),
+            })
+        print(json.dumps({"pages": pages, "images": images}))
+
+
+if __name__ == "__main__":
+    main()
