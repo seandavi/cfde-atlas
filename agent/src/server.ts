@@ -22,6 +22,7 @@ import { createProvenanceExtension, LEDGER, ledgerInfo, ledgerJsonl } from "./pr
 import { webFetchTool } from "agents/webfetch/pi";
 import { webSearchTool } from "agents/websearch/pi";
 import { createPdfTool } from "./pdf";
+import { checkUpload, UPLOAD_MAX_BYTES, UploadError } from "./uploads";
 import { createVersionsExtension, fileAt, pushToArtifacts, versionsOf, type Version } from "./versions";
 import { createWorkspaceTools } from "./workspace";
 
@@ -127,6 +128,26 @@ export class PiAgent extends DurableObject<Env> {
   readonly lifecycle = Lifecycle.install(this)
     .use(this.webSockets)
     .use(this.harness);
+
+  /**
+   * Write one uploaded file to /workspace/uploads/ (#91). Checked again here, behind the
+   * Worker's check, and refused once the conversation is over budget. The file is versioned
+   * with the rest of the workspace at the next answer's commit.
+   */
+  async upload(name: string, bytes: Uint8Array): Promise<{ path: string; size: number } | { error: string; status: number }> {
+    const refusal = await this.#budgetRefusal();
+    if (refusal) return { error: refusal, status: 402 };
+    let path: string;
+    try {
+      path = checkUpload(name, bytes);
+    } catch (error) {
+      if (error instanceof UploadError) return { error: error.message, status: error.status };
+      throw error;
+    }
+    await this.workspace.fs.mkdir(path.slice(0, path.lastIndexOf("/")), { recursive: true });
+    await this.workspace.fs.writeFile(path, bytes);
+    return { path, size: bytes.byteLength };
+  }
 
   /** Workspace files, newest first, for the artifact panel. */
   async files(): Promise<WorkspaceFile[]> {
@@ -254,6 +275,27 @@ export default {
       if (!path || path.split("/").some((seg) => seg === ".." || seg.startsWith(".")))
         return Response.json({ error: "bad path" }, { status: 400 });
       return Response.json(await env.PiAgent.getByName(vers[1]).versions(path));
+    }
+    // Uploads (#91): the raw file as the body, its name in `?name=`.
+    const upload = url.pathname.match(/^\/api\/sessions\/([\w-]{1,100})\/uploads$/);
+    if (upload) {
+      if (request.method !== "PUT") return new Response("Method not allowed", { status: 405 });
+      const origin = request.headers.get("origin");
+      if (origin && origin !== url.origin) return new Response("Forbidden origin", { status: 403 });
+      if (Number(request.headers.get("content-length") ?? 0) > UPLOAD_MAX_BYTES)
+        return Response.json({ error: `Files are limited to ${UPLOAD_MAX_BYTES / 1024 / 1024} MB` }, { status: 413 });
+      const name = url.searchParams.get("name") ?? "";
+      const bytes = new Uint8Array(await request.arrayBuffer());
+      try {
+        checkUpload(name, bytes);
+      } catch (error) {
+        if (error instanceof UploadError) return Response.json({ error: error.message }, { status: error.status });
+        throw error;
+      }
+      const written = await env.PiAgent.getByName(upload[1]).upload(name, bytes);
+      return "error" in written
+        ? Response.json({ error: written.error }, { status: written.status })
+        : Response.json(written);
     }
     if (url.pathname === "/api/config") return Response.json({ filesOrigin: `https://${env.FILES_HOST}` });
     if (url.pathname === "/api/session") {
