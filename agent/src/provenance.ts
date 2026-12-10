@@ -12,7 +12,7 @@ export const LEDGER = "/workspace/.provenance/ledger.jsonl";
 export function sourceKind(tool: string): "curated" | "fetched" | "derived" | "workspace" {
   if (tool.startsWith("cfde_atlas__")) return "curated";
   if (tool === "web_fetch" || tool === "web_search" || tool === "browser" || tool.includes("__")) return "fetched";
-  if (tool === "exec") return "derived";
+  if (tool === "exec" || tool === "bash" || tool === "python") return "derived";
   return "workspace";
 }
 

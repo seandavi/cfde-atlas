@@ -36,6 +36,16 @@
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*", "/agents/*", "/files/*", "/auth/*"]
   },
+  // The sandbox (#92): each PiAgent object starts its own container on demand and picks the
+  // image and instance size itself (src/sandbox.ts), so this block names only the image.
+  "containers": [
+    {
+      "class_name": "PiAgent",
+      "scheduling_policy": "durable_object",
+      "images": { "sandbox": { "dockerfile": "./container/Dockerfile" } },
+      "observability": { "enabled": true }
+    }
+  ],
   "durable_objects": {
     "bindings": [
       { "name": "PiAgent", "class_name": "PiAgent" },

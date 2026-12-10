@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
-import { Workspace, type DurableObjectStorageLike } from "@cloudflare/computer";
+import { Workspace, WorkspaceProxy, type DurableObjectStorageLike } from "@cloudflare/computer";
 import { CodemodeBackend } from "@cloudflare/computer/backends/codemode";
+import { ContainerBackend, WorkspaceContainerAPI } from "@cloudflare/computer/backends/container";
 import { createGitClient } from "@cloudflare/computer/git";
 import { createGitModule } from "@cloudflare/computer/modules/git";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -24,6 +25,14 @@ import { createProvenanceExtension, LEDGER, ledgerInfo, ledgerJsonl } from "./pr
 import { webFetchTool } from "agents/webfetch/pi";
 import { webSearchTool } from "agents/websearch/pi";
 import { createPdfTool } from "./pdf";
+import {
+  ContainerSandbox,
+  createSandboxTools,
+  SANDBOX_BACKEND,
+  SANDBOX_IMAGE,
+  SANDBOX_INSTANCE,
+  sandboxCostUsd
+} from "./sandbox";
 import { checkUpload, UPLOAD_MAX_BYTES, UploadError } from "./uploads";
 import { createVersionsExtension, fileAt, pushToArtifacts, versionsOf, type Version } from "./versions";
 import { createWorkspaceTools } from "./workspace";
@@ -35,10 +44,26 @@ const DEFAULT_MODEL_ID = "anthropic/claude-opus-5.5";
 export class PiAgent extends DurableObject<Env> {
   // Workers AI and AI Gateway over the AI binding, as a pi-ai provider.
   readonly ai = createAI({ binding: this.env.AI, gateway: this.env.AI_GATEWAY || "cfde-atlas" });
+  #containerApi: WorkspaceContainerAPI | undefined;
+  // The sandbox (#92): a Cloudflare Container this object starts on the first bash, python or
+  // preview_document call, running computerd with /workspace mounted (image: agent/container/).
+  // `egress: none` starts it with enableInternet off; the only host it can reach is the
+  // computerd sync channel back to this object.
+  readonly sandboxBackend = new ContainerBackend({
+    id: SANDBOX_BACKEND,
+    container: () => ({ getWorkspaceContainer: () => (this.#containerApi ??= new WorkspaceContainerAPI(this.ctx)) }),
+    workspace: { binding: "PiAgent", id: this.ctx.id.toString() },
+    egress: { mode: "none" },
+    name: SANDBOX_IMAGE,
+    instance: SANDBOX_INSTANCE,
+    // A cold start pulls the image and mounts the workspace.
+    connectTimeoutMs: 90_000
+  });
   // A durable filesystem on the object's SQLite, beside pi's own tables.
   // `exec` runs JavaScript modules in a fresh Dynamic Worker per call, with
   // no network of its own. `git` turns on `workspace.git`, which the `codemode:git`
   // module calls in the host; `allowNetwork` lets it clone, fetch and push.
+  // The codemode backend comes first, so it stays the default for `exec`.
   readonly workspace = new Workspace({
     storage: this.ctx.storage as unknown as DurableObjectStorageLike,
     git: createGitClient(),
@@ -48,9 +73,11 @@ export class PiAgent extends DurableObject<Env> {
         root: "/workspace",
         access: "read-write",
         modules: { "codemode:git": createGitModule({ allowNetwork: false }) }
-      })
+      }),
+      this.sandboxBackend
     ]
   });
+  readonly sandbox = new ContainerSandbox(this.workspace, this.ctx.storage, () => this.ctx.container);
   // A persistent Chrome on Browser Run for the `browser` tool (#91). Installed on the
   // Lifecycle, which keeps its record across hibernation; each pi conversation gets its own tab.
   readonly browser = new Browser({ provider: browserRun(this.env.BROWSER) });
@@ -71,6 +98,8 @@ export class PiAgent extends DurableObject<Env> {
           ...createWorkspaceTools(this.workspace),
           ...createOfficeTools(this.workspace),
           createPdfTool(this.workspace, this.env.BROWSER),
+          // bash, python and preview_document in the container sandbox.
+          ...createSandboxTools(this.sandbox, this.workspace),
           // Cloudflare's web tools: search through the AI Gateway (billed to it), and fetch
           // with a public-hosts-only URL policy, re-checked redirects, a size cap, and
           // Markdown conversion. Fetched content arrives wrapped as untrusted.
@@ -124,17 +153,21 @@ export class PiAgent extends DurableObject<Env> {
     () => this.#budgetRefusal()
   );
 
-  /** Model spend of this conversation so far, in USD. */
+  /** Spend of this conversation so far, in USD: model usage plus the sandbox's running time. */
   async spend(): Promise<number> {
     const usage = await (await this.harness.pi()).usage(BACKGROUND_CONTEXT);
-    return Object.values(usage.models).reduce((sum, u) => sum + ((u as { cost?: { total?: number } }).cost?.total ?? 0), 0);
+    const models = Object.values(usage.models).reduce(
+      (sum, u) => sum + ((u as { cost?: { total?: number } }).cost?.total ?? 0),
+      0
+    );
+    return models + sandboxCostUsd(await this.sandbox.seconds());
   }
 
   async #budgetRefusal(): Promise<string | null> {
     const cap = Number(this.env.SESSION_BUDGET_USD || "5");
     const spent = await this.spend();
     return spent >= cap
-      ? `This conversation has reached its budget ($${cap.toFixed(2)} of model usage). Start a new conversation to continue.`
+      ? `This conversation has reached its budget ($${cap.toFixed(2)} of model and sandbox usage). Start a new conversation to continue.`
       : null;
   }
   readonly webSockets = new WebSockets(this.sockets.options());
@@ -219,6 +252,16 @@ export class PiAgent extends DurableObject<Env> {
       console.warn("artifacts push failed", error);
       await this.ctx.storage.put("artifacts_error", String(error).slice(0, 500));
     }
+  }
+
+  /**
+   * computerd's sync channel (`http://computer.internal/api`, routed here by WorkspaceProxy) goes
+   * to the sandbox backend, which checks its bearer secret; everything else to the Lifecycle.
+   * Defining `fetch` here keeps the Lifecycle from installing its own.
+   */
+  async fetch(request: Request): Promise<Response> {
+    if (new URL(request.url).hostname === "computer.internal") return this.sandboxBackend.handleFetch(request);
+    return this.lifecycle.fetch(request);
   }
 
   /** Host startup, after the harness has opened pi. */
@@ -332,3 +375,5 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 export { UserHistory } from "./history";
+// The container's loopback to its Durable Object (`ctx.exports.WorkspaceProxy`).
+export { WorkspaceProxy };
