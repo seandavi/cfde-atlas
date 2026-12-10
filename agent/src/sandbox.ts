@@ -67,6 +67,11 @@ export function bashArgs(args: Record<string, unknown>): { command: string; time
   return { command: nonEmptyString(args.command, "command"), timeoutMs: timeoutMs(args.timeout_seconds) };
 }
 
+/** The backend runs commands with /bin/sh (dash); the `bash` tool promises bash. */
+export function bashCommand(command: string): string {
+  return `bash -c ${shellQuote(command)}`;
+}
+
 export function pythonArgs(args: Record<string, unknown>): { code: string; timeoutMs: number } {
   return { code: nonEmptyString(args.code, "code"), timeoutMs: timeoutMs(args.timeout_seconds) };
 }
@@ -302,7 +307,7 @@ export function createSandboxTools(sandbox: ContainerSandbox): ToolRegistration[
     executionMode: "sequential",
     async execute(args, _api, context) {
       const { command, timeoutMs } = bashArgs(args as Record<string, unknown>);
-      return runTool(command, { timeoutMs }, context.abortSignal);
+      return runTool(bashCommand(command), { timeoutMs }, context.abortSignal);
     }
   };
 

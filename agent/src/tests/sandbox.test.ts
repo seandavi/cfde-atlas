@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   bashArgs,
+  bashCommand,
   capPreviewImages,
   COMMAND_TIMEOUT_DEFAULT_SECONDS,
   COMMAND_TIMEOUT_MAX_SECONDS,
@@ -33,6 +34,13 @@ describe("bashArgs and pythonArgs", () => {
     expect(() => pythonArgs({ code: 42 })).toThrow(SandboxArgsError);
     expect(() => bashArgs({ command: "ls", timeout_seconds: 0 })).toThrow(SandboxArgsError);
     expect(() => bashArgs({ command: "ls", timeout_seconds: "60" })).toThrow(SandboxArgsError);
+  });
+});
+
+describe("bashCommand", () => {
+  it("runs the command with bash, quoted as one argument", () => {
+    expect(bashCommand("echo $((1+1)) && [[ -d /workspace ]]")).toBe("bash -c 'echo $((1+1)) && [[ -d /workspace ]]'");
+    expect(bashCommand("echo 'hi'")).toBe("bash -c 'echo '\\''hi'\\'''");
   });
 });
 
