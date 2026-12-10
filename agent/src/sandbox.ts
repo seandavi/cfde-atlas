@@ -12,6 +12,8 @@
 import type { Workspace, WorkspaceRuntimeResult } from "@cloudflare/computer";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { ToolRegistration } from "@earendil-works/pi-durable";
+import { Buffer } from "node:buffer";
+import { readFileBytes } from "./files";
 import { INLINE_IMAGE_MAX_CHARS, INLINE_IMAGES_TOTAL_MAX_CHARS } from "./uploads";
 
 /** The ContainerBackend's id on the Workspace. */
@@ -103,8 +105,15 @@ export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * Where preview_document's container command writes page images, one subdirectory per call.
+ * Hidden, so the files panel never lists it, and deleted before the tool returns, so the
+ * per-answer git versions never see it.
+ */
+export const PREVIEW_DIR = "/workspace/.preview";
+
 /** The container command for a preview (agent/container/preview-document). */
-export function previewCommand(request: PreviewRequest): string {
+export function previewCommand(request: PreviewRequest, outDir: string): string {
   return [
     "preview-document",
     shellQuote(request.path),
@@ -112,11 +121,82 @@ export function previewCommand(request: PreviewRequest): string {
     `--last ${request.last}`,
     `--scale-to ${PREVIEW_SCALE_TO}`,
     // Raw bytes, so the base64 (4/3 larger) fits the per-page cap.
-    `--max-image-bytes ${Math.floor((PREVIEW_IMAGE_MAX_CHARS * 3) / 4)}`
+    `--max-image-bytes ${Math.floor((PREVIEW_IMAGE_MAX_CHARS * 3) / 4)}`,
+    `--out-dir ${shellQuote(outDir)}`
   ].join(" ");
 }
 
 export type RenderedPage = { page: number; mime: string; data: string };
+
+const PREVIEW_MIMES = new Set(["image/png", "image/jpeg"]);
+
+/** What preview-document prints on stdout. */
+type PreviewManifest = { pages?: number; images?: { page: number; mime: string; path: string }[]; error?: string };
+
+/** The workspace file operations a preview needs. */
+export type PreviewFiles = {
+  read(path: string): Promise<Uint8Array>;
+  removeDir(path: string): Promise<void>;
+};
+
+type ToolOutput = { output: (TextContent | ImageContent)[]; isError?: boolean };
+
+/**
+ * Render `request` in the container into a fresh directory under `PREVIEW_DIR`, read the page
+ * images back through the workspace (the command's stdout is only a small manifest), and
+ * delete the directory whatever happens.
+ */
+export async function runPreview(
+  run: (command: string) => Promise<WorkspaceRuntimeResult<"utf8">>,
+  files: PreviewFiles,
+  request: PreviewRequest,
+  outDir = `${PREVIEW_DIR}/${crypto.randomUUID()}`
+): Promise<ToolOutput> {
+  try {
+    const result = await run(previewCommand(request, outDir));
+    let manifest: PreviewManifest;
+    try {
+      manifest = JSON.parse(result.stdout);
+    } catch {
+      return { output: [text(`preview failed:\n\n${formatResult(result)}`)], isError: true };
+    }
+    if (manifest.error || result.exitCode !== 0)
+      return { output: [text(`preview failed: ${manifest.error ?? formatResult(result)}`)], isError: true };
+
+    const pages: RenderedPage[] = [];
+    for (const image of manifest.images ?? []) {
+      if (!image.path.startsWith(`${outDir}/`) || image.path.includes("/../") || !PREVIEW_MIMES.has(image.mime))
+        return { output: [text(`preview failed: unexpected image ${JSON.stringify(image)}`)], isError: true };
+      let bytes: Uint8Array;
+      try {
+        bytes = await files.read(image.path);
+      } catch (error) {
+        const sync = result.sync.status === "pending" ? ` (sync pending: ${result.sync.error ?? "unknown"})` : "";
+        return {
+          output: [text(`preview failed: page ${image.page} did not reach the workspace${sync}: ${String(error)}`)],
+          isError: true
+        };
+      }
+      pages.push({ page: image.page, mime: image.mime, data: Buffer.from(bytes).toString("base64") });
+    }
+
+    const { kept, omitted } = capPreviewImages(pages);
+    const lines = [
+      `${request.path}: ${manifest.pages} page(s) in all; showing ${kept.map((p) => p.page).join(", ") || "none"}.`,
+      ...omitted.map((o) =>
+        o.reason === "too large"
+          ? `Page ${o.page} left out: too large to show even as a small JPEG.`
+          : `Page ${o.page} left out to keep this result small: ask for it with first_page=${o.page}.`
+      )
+    ];
+    if (manifest.pages && request.last < manifest.pages && omitted.length === 0)
+      lines.push(`Pages ${request.last + 1}-${manifest.pages} not shown: ask with first_page=${request.last + 1}.`);
+    const images: ImageContent[] = kept.map((p) => ({ type: "image", mimeType: p.mime, data: p.data }));
+    return { output: [text(lines.join("\n")), ...images] };
+  } finally {
+    await files.removeDir(outDir).catch((error) => console.warn("preview cleanup failed", outDir, error));
+  }
+}
 
 /**
  * The pages that go to the model: in page order, each under the per-page cap, until the
@@ -286,7 +366,7 @@ const SANDBOX_ABOUT =
   "The sandbox has no network access: fetch data with tools first and save it under /workspace. The first command after " +
   "a few idle minutes takes several seconds longer while the container starts; files persist, processes and /tmp do not.";
 
-export function createSandboxTools(sandbox: ContainerSandbox): ToolRegistration[] {
+export function createSandboxTools(sandbox: ContainerSandbox, workspace: Workspace): ToolRegistration[] {
   async function runTool(command: string, options: { stdin?: string; timeoutMs: number }, signal: AbortSignal | undefined) {
     const result = await sandbox.run(command, { ...options, signal });
     return { output: [text(formatResult(result))], isError: result.exitCode !== 0 };
@@ -350,28 +430,14 @@ export function createSandboxTools(sandbox: ContainerSandbox): ToolRegistration[
     executionMode: "sequential",
     async execute(args, _api, context) {
       const request = previewArgs(args as Record<string, unknown>);
-      const result = await sandbox.run(previewCommand(request), { timeoutMs: 300_000, signal: context.abortSignal });
-      let parsed: { pages?: number; images?: RenderedPage[]; error?: string };
-      try {
-        parsed = JSON.parse(result.stdout);
-      } catch {
-        return { output: [text(`preview failed:\n\n${formatResult(result)}`)], isError: true };
-      }
-      if (parsed.error || result.exitCode !== 0)
-        return { output: [text(`preview failed: ${parsed.error ?? formatResult(result)}`)], isError: true };
-      const { kept, omitted } = capPreviewImages(parsed.images ?? []);
-      const lines = [
-        `${request.path}: ${parsed.pages} page(s) in all; showing ${kept.map((p) => p.page).join(", ") || "none"}.`,
-        ...omitted.map((o) =>
-          o.reason === "too large"
-            ? `Page ${o.page} left out: too large to show even as a small JPEG.`
-            : `Page ${o.page} left out to keep this result small: ask for it with first_page=${o.page}.`
-        )
-      ];
-      if (parsed.pages && request.last < parsed.pages && omitted.length === 0)
-        lines.push(`Pages ${request.last + 1}-${parsed.pages} not shown: ask with first_page=${request.last + 1}.`);
-      const images: ImageContent[] = kept.map((p) => ({ type: "image", mimeType: p.mime, data: p.data }));
-      return { output: [text(lines.join("\n")), ...images] };
+      return runPreview(
+        (command) => sandbox.run(command, { timeoutMs: 300_000, signal: context.abortSignal }),
+        {
+          read: (path) => readFileBytes(workspace, path),
+          removeDir: (path) => workspace.fs.rm(path, { recursive: true, force: true })
+        },
+        request
+      );
     }
   };
 

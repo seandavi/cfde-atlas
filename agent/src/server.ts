@@ -99,7 +99,7 @@ export class PiAgent extends DurableObject<Env> {
           ...createOfficeTools(this.workspace),
           createPdfTool(this.workspace, this.env.BROWSER),
           // bash, python and preview_document in the container sandbox.
-          ...createSandboxTools(this.sandbox),
+          ...createSandboxTools(this.sandbox, this.workspace),
           // Cloudflare's web tools: search through the AI Gateway (billed to it), and fetch
           // with a public-hosts-only URL policy, re-checked redirects, a size cap, and
           // Markdown conversion. Fetched content arrives wrapped as untrusted.
