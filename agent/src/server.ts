@@ -7,13 +7,15 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { routeAgentRequest } from "agents";
+import { Browser, browserRun } from "agents/browser";
+import { browserTool } from "agents/browser/pi";
 import { PiHarness } from "agents/harness/pi";
 import { Lifecycle } from "agents/lifecycle";
 import { createAI } from "agents/models/pi-ai";
 import { WebSockets } from "agents/websockets";
 import { PiSessionSockets } from "./sockets";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
-import { MCP_SERVERS, PREAMBLE } from "./grounding";
+import { filesHostSection, MCP_SERVERS, PREAMBLE } from "./grounding";
 import { currentUser, handleAuth } from "./auth";
 import { fileResponse, listFiles, readFileBytes, safePath, servablePath, type WorkspaceFile } from "./files";
 import { createMcpExtensions } from "./mcp";
@@ -49,13 +51,22 @@ export class PiAgent extends DurableObject<Env> {
       })
     ]
   });
+  // A persistent Chrome on Browser Run for the `browser` tool (#91). Installed on the
+  // Lifecycle, which keeps its record across hibernation; each pi conversation gets its own tab.
+  readonly browser = new Browser({ provider: browserRun(this.env.BROWSER) });
   readonly registry = createRegistry();
   readonly harness = new PiHarness({
     harness: async ({ storage, context, onWake }) => {
       // The system prompt, workspace tools and web fetch.
+      const session = this.ctx.id.name;
       this.registry.install({
         name: "cfde-atlas",
-        sections: [{ key: "preamble", render: () => PREAMBLE, tag: false }],
+        sections: [
+          { key: "preamble", render: () => PREAMBLE, tag: false },
+          ...(session
+            ? [{ key: "files_host", render: () => filesHostSection(`https://${this.env.FILES_HOST}`, session) }]
+            : [])
+        ],
         tools: [
           ...createWorkspaceTools(this.workspace),
           ...createOfficeTools(this.workspace),
@@ -64,7 +75,9 @@ export class PiAgent extends DurableObject<Env> {
           // with a public-hosts-only URL policy, re-checked redirects, a size cap, and
           // Markdown conversion. Fetched content arrives wrapped as untrusted.
           webSearchTool({ binding: this.env.AI, gateway: this.env.AI_GATEWAY || "cfde-atlas" }),
-          webFetchTool({ binding: this.env.AI, userAgent: "cfde-atlas-agent/0.1 (+https://cfde-atlas-agent.cancerdatasci.org)" })
+          webFetchTool({ binding: this.env.AI, userAgent: "cfde-atlas-agent/0.1 (+https://cfde-atlas-agent.cancerdatasci.org)" }),
+          // CDP in a Dynamic Worker; screenshots come back to the model as images.
+          browserTool({ browser: this.browser, loader: this.env.LOADER })
         ]
       });
       this.registry.install(createProvenanceExtension(this.ctx.storage.sql));
@@ -127,6 +140,7 @@ export class PiAgent extends DurableObject<Env> {
   readonly webSockets = new WebSockets(this.sockets.options());
   readonly lifecycle = Lifecycle.install(this)
     .use(this.webSockets)
+    .use(this.browser)
     .use(this.harness);
 
   /**

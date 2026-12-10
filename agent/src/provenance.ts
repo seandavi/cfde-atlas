@@ -11,7 +11,7 @@ export const LEDGER = "/workspace/.provenance/ledger.jsonl";
 /** curated = our MCP data; fetched = the web or other teams' servers; derived = code run here. */
 export function sourceKind(tool: string): "curated" | "fetched" | "derived" | "workspace" {
   if (tool.startsWith("cfde_atlas__")) return "curated";
-  if (tool === "web_fetch" || tool === "web_search" || tool.includes("__")) return "fetched";
+  if (tool === "web_fetch" || tool === "web_search" || tool === "browser" || tool.includes("__")) return "fetched";
   if (tool === "exec") return "derived";
   return "workspace";
 }
