@@ -13,6 +13,18 @@
         document.documentElement.style.colorScheme = mode;
       })();
     </script>
+    <!-- GA4 (same property as the atlas app). Only origin + path is reported: the ?s= session id
+         opens a conversation (no sign-in yet), so it must not reach Google. -->
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-KLLV1GCF4E"></script>
+    <script>
+      window.dataLayer = window.dataLayer || [];
+      function gtag() { dataLayer.push(arguments); }
+      gtag("js", new Date());
+      gtag("config", "G-KLLV1GCF4E", {
+        page_location: location.origin + location.pathname,
+        page_referrer: document.referrer ? new URL(document.referrer).origin + "/" : undefined,
+      });
+    </script>
   </head>
   <body>
     <div id="root"></div>
