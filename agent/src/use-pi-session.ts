@@ -1,4 +1,4 @@
-import type { EntryId } from "@earendil-works/pi-durable";
+import type { EntryId, UserInput } from "@earendil-works/pi-durable";
 import { useAgent } from "agents/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PiSessionMirror } from "./mirror";
@@ -118,8 +118,8 @@ export function usePiSession(object: string) {
    * first.
    */
   const submit = useCallback(
-    (text: string, whenBusy: "followUp" | "steer" = "followUp") =>
-      send(outbox.submit(text, whenBusy)),
+    (input: UserInput, whenBusy: "followUp" | "steer" = "followUp") =>
+      send(outbox.submit(input, whenBusy)),
     [send, outbox]
   );
 
