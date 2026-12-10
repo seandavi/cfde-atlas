@@ -16,6 +16,8 @@ It started from Cloudflare's Pi harness example (`cloudflare/agents` `examples/n
 | MCP bridge: CFDE servers through the gateway `cfde-mcp.cancerdatasci.org`. `cfde_atlas__*` (curated data, seandavi/cfde-atlas-etl#96) is offered up front; GlyGen, PerturbSeqr and PWB are deferred behind `tool_search` | `src/mcp.ts`, `MCP_SERVERS` in `src/grounding.ts` |
 | `web_search` (Cloudflare Web Search via the cfde-atlas AI Gateway) and `web_fetch` (public hosts only, redirects re-checked, Markdown conversion), from `agents/websearch/pi` and `agents/webfetch/pi` | `src/server.ts` |
 | `render_pdf` (Browser Rendering, offline) | `src/pdf.ts` |
+| `browser` (Agents SDK `browserTool` on Browser Run): CDP from a Dynamic Worker, one tab per conversation, screenshots back to the model as images. The prompt has the agent screenshot its HTML reports at their files-host URL and fix what it sees | `src/server.ts`, `src/grounding.ts` |
+| Uploads: composer button and drag-and-drop, `PUT /api/sessions/:id/uploads?name=…` into `/workspace/uploads/` (25 MB, allowlisted types, checked server-side); images also go to the model inline | `src/uploads.ts`, `src/attachments.ts` |
 | Provenance ledger: every tool call appended to `/workspace/.provenance/ledger.jsonl` with source kind and result digest | `src/provenance.ts` |
 | Workspace tools: read, write, edit, ls, find, grep, delete, exec (JS + git) | `src/workspace.ts` |
 | Versions: a git commit of `/workspace` after every answered run (message = the prompt), a per-file version picker in the panel (`/api/sessions/:id/versions`, `?rev=` on files), and for conversations a signed-in user saves, a push to a Cloudflare Artifacts repo `atlas-<session>` in namespace `cfde-atlas` | `src/versions.ts` |
@@ -33,4 +35,6 @@ pnpm run deploy
 
 # smoke test against the live Worker
 node scripts/ask.mjs https://cfde-atlas-agent.cancerdatasci.org my-session "How many CFDE grants are in the curated data?"
+# with an upload
+node scripts/ask.mjs https://cfde-atlas-agent.cancerdatasci.org my-session "Summarize this table" --upload data.csv
 ```

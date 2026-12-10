@@ -19,6 +19,7 @@ import type {
   PiCommandResult,
   PiServerMessage
 } from "./protocol";
+import { checkInlineImages } from "./uploads";
 
 const SESSION_TAG_PREFIX = "pi-session:";
 const SESSION_QUERY = "session";
@@ -297,6 +298,7 @@ export class PiSessionSockets {
       case "submit": {
         const refusal = await this.#beforeSubmit();
         if (refusal) throw new Error(refusal);
+        checkInlineImages(message.input);
         return await handle.submit(message.input, {
           ...(message.whenBusy ? { whenBusy: message.whenBusy } : {}),
           ...(message.operationId ? { operationId: message.operationId } : {})

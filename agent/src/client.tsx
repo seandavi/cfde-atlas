@@ -17,6 +17,7 @@ import {
   GearIcon,
   ListChecksIcon,
   MoonIcon,
+  PaperclipIcon,
   PaperPlaneRightIcon,
   PlusIcon,
   StopIcon,
@@ -30,6 +31,8 @@ import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState
 import { createRoot } from "react-dom/client";
 import { Streamdown } from "streamdown";
 import { AccountButton, HistoryPanel, useMe } from "./account";
+import { formatSize, messageWithAttachments, useAttachments } from "./attachments";
+import { UPLOAD_ACCEPT, UPLOAD_MAX_BYTES } from "./uploads";
 import {
   ArtifactCard,
   ArtifactPanel,
@@ -265,10 +268,25 @@ function UserMessage({ message }: { message: EntryMessage }) {
   const text = message.parts
     .map((part) => (part.type === "text" ? part.text : ""))
     .join("");
+  const images = message.parts.filter((part) => part.type === "image");
   return (
     <div className="flex justify-end">
       <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-md bg-kumo-contrast px-4 py-2.5 text-sm leading-relaxed text-kumo-inverse">
         {text}
+        {images.length ? (
+          <div className="mt-2 flex flex-wrap gap-2">
+            {images.map((image, index) =>
+              image.type === "image" ? (
+                <img
+                  key={index}
+                  src={`data:${image.mimeType};base64,${image.data}`}
+                  alt="Uploaded image"
+                  className="max-h-40 max-w-full rounded-lg"
+                />
+              ) : null
+            )}
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -566,6 +584,9 @@ function App() {
   const endRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = useState(false);
+  const uploads = useAttachments(session);
   // Distance from the bottom to keep while earlier messages load above.
   const keepFromBottom = useRef<number | null>(null);
   // Whether the reader is at the bottom: new messages scroll into view only
@@ -774,11 +795,12 @@ function App() {
   /** While a run is going, Enter queues a follow-up and Steer joins the run. */
   const submit = (whenBusy: "followUp" | "steer" = "followUp") => {
     const text = prompt.trim();
-    if (!text || !connected) return;
+    if ((!text && !uploads.ready) || uploads.uploading || !connected) return;
     setPrompt("");
     // Sending a message always brings the conversation back to the bottom.
     following.current = true;
-    submitPrompt(text, whenBusy);
+    submitPrompt(messageWithAttachments(text, uploads.attachments), whenBusy);
+    uploads.clear();
   };
 
   const newSession = () => {
@@ -1020,6 +1042,20 @@ function App() {
               event.preventDefault();
               submit();
             }}
+            onDragOver={(event) => {
+              if (!event.dataTransfer.types.includes("Files")) return;
+              event.preventDefault();
+              setDragging(true);
+            }}
+            onDragLeave={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
+            }}
+            onDrop={(event) => {
+              if (!event.dataTransfer.files.length) return;
+              event.preventDefault();
+              setDragging(false);
+              if (connected) uploads.add(event.dataTransfer.files);
+            }}
             className="mx-auto max-w-3xl px-5 pt-3"
           >
             <label
@@ -1028,7 +1064,64 @@ function App() {
             >
               Ask the CFDE Atlas agent
             </label>
-            <div className="flex items-end gap-3 rounded-xl border border-kumo-line bg-kumo-base p-3 shadow-sm transition-shadow focus-within:border-kumo-brand focus-within:ring-2 focus-within:ring-kumo-brand">
+            {uploads.attachments.length ? (
+              <ul className="mb-2 flex flex-wrap gap-1.5" aria-label="Attached files">
+                {uploads.attachments.map((a) => (
+                  <li
+                    key={a.id}
+                    className={`flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-xs ${
+                      a.status === "error" ? "border-kumo-danger text-kumo-danger" : "border-kumo-line"
+                    }`}
+                    title={a.error ?? a.path ?? a.name}
+                  >
+                    <PaperclipIcon size={12} className="shrink-0" />
+                    <span className="truncate">{a.name}</span>
+                    <span className="shrink-0 text-kumo-subtle">
+                      {a.status === "uploading"
+                        ? "Uploading…"
+                        : a.status === "error"
+                          ? a.error
+                          : formatSize(a.size)}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${a.name}`}
+                      onClick={() => uploads.remove(a.id)}
+                      className="shrink-0 rounded p-0.5 hover:bg-kumo-elevated"
+                    >
+                      <XIcon size={12} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            <div
+              className={`flex items-end gap-3 rounded-xl border bg-kumo-base p-3 shadow-sm transition-shadow focus-within:border-kumo-brand focus-within:ring-2 focus-within:ring-kumo-brand ${
+                dragging ? "border-kumo-brand ring-2 ring-kumo-brand" : "border-kumo-line"
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept={UPLOAD_ACCEPT}
+                className="hidden"
+                onChange={(event) => {
+                  if (event.target.files) uploads.add(event.target.files);
+                  event.target.value = "";
+                }}
+              />
+              <Button
+                type="button"
+                variant="ghost"
+                shape="square"
+                aria-label="Attach files"
+                title={`Attach files (CSV, TSV, Excel, PDF, Word, PowerPoint, images, text, JSON; up to ${UPLOAD_MAX_BYTES / 1024 / 1024} MB each), or drop them here`}
+                disabled={!connected}
+                onClick={() => fileInputRef.current?.click()}
+                icon={<PaperclipIcon size={18} />}
+                className="mb-0.5"
+              />
               <InputArea
                 id="composer"
                 ref={composerRef}
@@ -1056,7 +1149,7 @@ function App() {
                     variant="secondary"
                     size="sm"
                     aria-label="Steer"
-                    disabled={prompt.trim() === ""}
+                    disabled={(prompt.trim() === "" && !uploads.ready) || uploads.uploading}
                     onClick={() => submit("steer")}
                   >
                     Steer
@@ -1076,7 +1169,7 @@ function App() {
                   variant="primary"
                   shape="square"
                   aria-label="Send message"
-                  disabled={!connected || prompt.trim() === ""}
+                  disabled={!connected || (prompt.trim() === "" && !uploads.ready) || uploads.uploading}
                   icon={<PaperPlaneRightIcon size={18} />}
                   className="mb-0.5"
                 />
