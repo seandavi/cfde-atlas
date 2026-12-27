@@ -52,7 +52,7 @@ All tables join on **NIH core project number** (e.g., `U54OD036472`). This is th
 Next.js (App Router)
   ├─ UI: Vercel AI SDK chat surface
   ├─ API routes:
-  │    /api/chat       → @ai-sdk/google → gemini-3.5-flash
+  │    /api/chat       → @ai-sdk/google-vertex → gemini-3.5-flash
   │    /api/tools/*    → schema-introspection + query tools (LLM-callable)
   └─ Postgres access via postgres.js (or Drizzle if schema gets complex)
        └─ pg_duckdb escape hatch if analytical workloads emerge
@@ -66,7 +66,7 @@ No separate Python backend. No MCP server. Schema-introspection + query are LLM 
 
 ## Model choice
 
-**Default:** `gemini-3.5-flash` via `@ai-sdk/google`.
+**Default:** `gemini-3.5-flash` via `@ai-sdk/google-vertex`.
 
 - 1M token context (room for full schema + worked-example exchanges)
 - Native function calling, structured output, code execution
@@ -128,7 +128,7 @@ Prompt template lives in `app/lib/prompts/system.ts` (or wherever the AI SDK's c
 **Single command target:** `pnpm deploy` (Vercel or Netlify CLI).
 
 **Environment variables (`.env.local`, never committed):**
-- `GOOGLE_GENERATIVE_AI_API_KEY` — Gemini API access (or Vertex service-account JSON if Vertex-routed)
+- `GOOGLE_VERTEX_API_KEY` — Gemini through Vertex AI
 - `DATABASE_URL` — Postgres connection string
 - `(future)` `ORCID_CLIENT_ID` + `ORCID_CLIENT_SECRET` if auth lights up
 

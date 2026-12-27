@@ -18,7 +18,7 @@ The image is ~200 MB based on `node:22-alpine` + Next.js standalone output. It r
 
 ```bash
 docker run --rm -it -p 3000:3000 \
-  -e GOOGLE_GENERATIVE_AI_API_KEY="…" \
+  -e GOOGLE_VERTEX_API_KEY="…" \
   -e DATABASE_URL="postgresql://user:pass@host:5432/db" \
   monode/cfde-atlas:local
 ```
@@ -47,4 +47,4 @@ It expects the `monode/cfde-atlas:local` tag to exist on the host. Build there f
 
 - It is not OpenNext / Cloudflare Workers. That's [`../cloudflare/`](../cloudflare/) — different build process, different runtime.
 - It is not Vercel. Vercel doesn't use Dockerfiles.
-- It does not bake secrets in. `GOOGLE_GENERATIVE_AI_API_KEY` and `DATABASE_URL` come from the compose env or a `.env` file at runtime, never the image.
+- It does not bake secrets in. `GOOGLE_VERTEX_API_KEY` and `DATABASE_URL` come from the compose env or a `.env` file at runtime, never the image.

@@ -17,7 +17,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@ai-sdk/google": "^3.0.78",
+    "@ai-sdk/google-vertex": "^4.0.249",
     "@ai-sdk/react": "^3.0.190",
     "@next/third-parties": "^16.2.6",
     "ai": "^6.0.188",

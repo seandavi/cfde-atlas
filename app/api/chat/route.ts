@@ -5,7 +5,7 @@ import {
   streamText,
   type UIMessage,
 } from "ai";
-import { google } from "@ai-sdk/google";
+import { vertex } from "@ai-sdk/google-vertex";
 
 import { buildSystemPrompt } from "@/app/lib/prompts/system";
 import { sessionCookieName } from "@/app/lib/sessions";
@@ -81,7 +81,7 @@ export async function POST(req: Request) {
   }
 
   const result = streamText({
-    model: google(MODEL_ID),
+    model: vertex(MODEL_ID),
     system: buildSystemPrompt({ maxSteps: MAX_STEPS, schemaDigest }),
     messages: await convertToModelMessages(messages),
     tools: cfdeTools,

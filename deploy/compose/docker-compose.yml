@@ -39,8 +39,8 @@ services:
       #   sudo install -d -o 1001 -g 1001 /data/davsean/cfde_atlas_logs
       - /data/davsean/cfde_atlas_logs:/var/log/cfde-atlas:rw
     environment:
-      # Gemini API access — required. See .env.example.
-      GOOGLE_GENERATIVE_AI_API_KEY: ${GOOGLE_GENERATIVE_AI_API_KEY:?GOOGLE_GENERATIVE_AI_API_KEY must be set in .env}
+      # Gemini through Vertex AI — required. See .env.example.
+      GOOGLE_VERTEX_API_KEY: ${GOOGLE_VERTEX_API_KEY:?GOOGLE_VERTEX_API_KEY must be set in .env}
       # Postgres connection — required. Resolves `pg_main` over the
       # `pg_main_stack_default` docker bridge below. Password sourced
       # from GSM (cdsci-infra / cfde-atlas-dev-db-password-onclappc02).

@@ -44,4 +44,4 @@ jobs:
         env:
           # Make sure the build never expects a live API key — the chat
           # handler reads it at request time, not build time.
-          GOOGLE_GENERATIVE_AI_API_KEY: ci-noop
+          GOOGLE_VERTEX_API_KEY: ci-noop
