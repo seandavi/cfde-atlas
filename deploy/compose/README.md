@@ -21,7 +21,7 @@ cd cfde-atlas/deploy/compose
 
 # 2. Configure environment
 cp .env.example .env
-# Fill in GOOGLE_GENERATIVE_AI_API_KEY, DATABASE_URL, SESSION_SIGNING_SECRET.
+# Fill in GOOGLE_VERTEX_API_KEY, DATABASE_URL, SESSION_SIGNING_SECRET.
 # (DATABASE_URL password lives in GSM — see .env.example for the gcloud invocation.)
 
 # 3. Ensure shared infra is up (monode owns these)

@@ -10,7 +10,7 @@ This document covers how to set up the project, the conventions we follow, and w
 git clone https://github.com/seandavi/cfde-atlas.git
 cd cfde-atlas
 npm install
-cp .env.example .env.local   # then fill in GOOGLE_GENERATIVE_AI_API_KEY
+cp .env.example .env.local   # then fill in GOOGLE_VERTEX_API_KEY
 npm run dev
 ```
 

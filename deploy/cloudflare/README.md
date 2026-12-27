@@ -15,7 +15,7 @@ If/when the move happens, this directory will contain:
 - `wrangler.toml` — Workers project config (name, account ID, route, bindings).
 - `open-next.config.ts` — [`@opennextjs/cloudflare`](https://opennext.js.org/cloudflare) adapter config.
 - A Hyperdrive binding for the Postgres connection (configured in the Cloudflare dashboard; the binding name appears in `wrangler.toml`).
-- An `env.example` documenting Worker secrets (`GOOGLE_GENERATIVE_AI_API_KEY`, etc.).
+- An `env.example` documenting Worker secrets (`GOOGLE_VERTEX_API_KEY`, etc.).
 
 The application code in `app/` should not need to change. The DB access module should already be the one swap-point that picks up the Hyperdrive `env.HYPERDRIVE.connectionString` instead of `process.env.DATABASE_URL`.
 

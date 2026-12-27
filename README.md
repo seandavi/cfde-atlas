@@ -41,7 +41,7 @@ Everything below is for people running, modifying, or deploying `cfde-atlas`. En
 git clone https://github.com/seandavi/cfde-atlas.git
 cd cfde-atlas
 npm install
-echo "GOOGLE_GENERATIVE_AI_API_KEY=…" > .env.local
+echo "GOOGLE_VERTEX_API_KEY=…" > .env.local
 npm run dev
 ```
 
@@ -51,7 +51,7 @@ Open [http://localhost:3000](http://localhost:3000) and try one of the seeded pr
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `GOOGLE_GENERATIVE_AI_API_KEY` | yes | Gemini API access via `@ai-sdk/google`. |
+| `GOOGLE_VERTEX_API_KEY` | yes | Gemini through Vertex AI, via `@ai-sdk/google-vertex`. |
 | `DATABASE_URL` | not yet | Postgres connection. Wiring tracked in the open issues. |
 
 ---
@@ -67,7 +67,7 @@ sequenceDiagram
     actor User as User
     participant UI as Next.js UI<br/>(React 19)
     participant API as /api/chat<br/>(route handler)
-    participant LLM as Gemini 3.5 Flash<br/>(via @ai-sdk/google)
+    participant LLM as Gemini 3.5 Flash<br/>(via @ai-sdk/google-vertex)
     participant Tools as cfdeTools<br/>(list/describe/run/chart)
     participant DB as Postgres<br/>(analytics schema)
     participant VL as Vega-Lite<br/>(client render)
@@ -118,7 +118,7 @@ flowchart LR
         ETL --> PG
     end
 
-    LLM(["Gemini 3.5 Flash<br/>@ai-sdk/google"])
+    LLM(["Gemini 3.5 Flash<br/>@ai-sdk/google-vertex"])
 
     UI <-->|SSE| ROUTE
     ROUTE <--> LLM
@@ -139,7 +139,7 @@ The model plans a multi-step loop bounded by a step budget (currently 40) — it
 - **Tailwind v4** — utility-first styling, no design-system overhead.
 
 ### LLM layer
-- **Vercel AI SDK v6** (`ai`, `@ai-sdk/google`, `@ai-sdk/react`) — provider-agnostic tool calling, streaming, UI message types.
+- **Vercel AI SDK v6** (`ai`, `@ai-sdk/google-vertex`, `@ai-sdk/react`) — provider-agnostic tool calling, streaming, UI message types.
 - **Gemini 3.5 Flash** — 1M-token context, native function calling, cost profile sized for many ad-hoc queries.
 
 ### Data
